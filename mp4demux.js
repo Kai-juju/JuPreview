@@ -10,10 +10,17 @@ const td = new TextDecoder("latin1");
 const fourcc = (dv, o) => td.decode(new Uint8Array(dv.buffer, dv.byteOffset + o, 4));
 
 /* On some laptops every read of a dropped file costs ~2 s regardless of size,
- * so the first and last 2 MB (where the index lives) are each read once and
- * the small header reads are served from them. */
-const HEAD = 2 * 1024 * 1024;
-const heads = new WeakMap(), tails = new WeakMap();
+ * so the start of the file is read once as a whole 32 MB block (the index for
+ * camera files, plus the first seconds of picture, which the CPU decoder is
+ * handed instead of reading it again), and the last 2 MB once for files with
+ * the index at the end. Small header reads are served from those. */
+const HEAD = 32 * 1024 * 1024, TAIL = 2 * 1024 * 1024;
+const heads = new Map(), tails = new WeakMap();   // heads: a few most recent files only
+export function takeHead(file) {
+  const h = heads.get(file);
+  heads.delete(file);
+  return h || null;
+}
 export const demuxReads = { n: 0, ms: 0 };
 async function rawRead(file, start, end) {
   const t0 = performance.now();
@@ -24,12 +31,15 @@ async function rawRead(file, start, end) {
 async function readRange(file, start, len) {
   if (start + len <= HEAD) {
     let head = heads.get(file);
-    if (!head) heads.set(file, head = rawRead(file, 0, Math.min(file.size, HEAD)));
+    if (!head) {
+      heads.set(file, head = rawRead(file, 0, Math.min(file.size, HEAD)));
+      for (const k of heads.keys()) if (heads.size > 3) heads.delete(k);   // cap memory
+    }
     const buf = await head;
     if (start + len <= buf.byteLength) return new DataView(buf, start, len);
   }
   // Index at the end (re-wrapped files): read the last 2 MB once as well.
-  const tailStart = Math.max(0, file.size - HEAD);
+  const tailStart = Math.max(0, file.size - TAIL);
   if (start >= tailStart && start + len <= file.size) {
     let tail = tails.get(file);
     if (!tail) tails.set(file, tail = rawRead(file, tailStart, file.size));

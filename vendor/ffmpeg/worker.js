@@ -213,9 +213,23 @@ const mount = ({ fsType, options, mountPoint }) => {
     const fs = ffmpeg.FS.filesystems[str];
     if (!fs)
         return false;
+    const head = options && options.jpHead;
+    if (head)
+        delete options.jpHead;
     if (str === "WORKERFS")
         blockRead(fs);
     ffmpeg.FS.mount(fs, options, mountPoint);
+    // JuPreview: seed block 0 with the bytes the page already read.
+    if (head && str === "WORKERFS" && options.files && options.files.length === 1) {
+        try {
+            const file = options.files[0];
+            const node = ffmpeg.FS.lookupPath(mountPoint + "/" + file.name).node;
+            const end = Math.min(file.size, BLOCK);
+            if (head.byteLength === end)
+                node.__jpCache = new Map([[0, { k: 0, start: 0, end, used: 0, data: new Uint8Array(head) }]]);
+        }
+        catch (e) { }
+    }
     return true;
 };
 const unmount = ({ mountPoint }) => {
