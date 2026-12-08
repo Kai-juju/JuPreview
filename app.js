@@ -43,8 +43,9 @@ const PREVIEW_HEIGHT = 540; // fallback preview height; 540 keeps scaling + enco
 const ANAMORPHIC_FACTOR = 1.5; // horizontal desqueeze applied by the 1.5× button
 const DEFAULT_LUT_URL = "luts/CinemaGamut_CanonLog3-to-BT709_WideDR_33_FF_Ver_2_0.cube";
 const DEFAULT_LUT_LABEL = "Canon WideDR (official .cube)";
-const FIRST_SEGMENT = 2;   // seconds prepared before playback starts (fallback path)
+const FIRST_SEGMENT = +new URLSearchParams(location.search).get("first") || 1;   // seconds in the first segment: the first picture appears when it is done
 const SEGMENT = 6;
+const RAMP_SEGMENT = +new URLSearchParams(location.search).get("ramp") || 3;   // second segment
 // ?full keeps every frame on the CPU path (no lite mode).
 const FULL_RATE = new URLSearchParams(location.search).has("full");
 // ?newcore tries the slim custom decoder build (FFmpeg 8 with browser SIMD,
@@ -53,6 +54,77 @@ const NEW_CORE = new URLSearchParams(location.search).has("newcore");   // force
 const OLD_CORE = new URLSearchParams(location.search).has("oldcore");   // force the stock build
 const NO_SLICE = new URLSearchParams(location.search).has("noslice");   // lite mode without slice threads
 const NO_SKIPLF = new URLSearchParams(location.search).has("deblock");   // keep the deblocking filter
+const NO_CACHE = new URLSearchParams(location.search).has("nocache");    // don't reuse or save prepared clips
+
+/* ── prepared-clip cache ─────────────────────────────
+ * Finished CPU previews are kept in the browser's private storage (OPFS),
+ * keyed by file name, size and modified time, so opening the same clip again
+ * (after a reload, or another day) is instant. Capped at CACHE_MAX bytes;
+ * least recently used previews are dropped first. */
+const CACHE_MAX = 1024 * 1024 * 1024;
+const cacheDir = (async () => {
+  if (NO_CACHE || !navigator.storage || !navigator.storage.getDirectory) return null;
+  try { return await (await navigator.storage.getDirectory()).getDirectoryHandle("jp-cache", { create: true }); }
+  catch { return null; }
+})();
+function cacheKey(f) {
+  let h = 0;
+  for (let i = 0; i < f.name.length; i++) h = (Math.imul(h, 31) + f.name.charCodeAt(i)) | 0;
+  return `${f.size}-${f.lastModified}-${(h >>> 0).toString(36)}`;
+}
+async function cacheIndex(dir) {
+  try { return JSON.parse(await (await (await dir.getFileHandle("index.json")).getFile()).text()); }
+  catch { return {}; }
+}
+async function cacheWriteFile(dir, name, data) {
+  const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
+  await w.write(data);
+  await w.close();
+}
+async function cacheLoad(clip) {
+  const dir = await cacheDir;
+  if (!dir) return false;
+  const key = cacheKey(clip.file);
+  try {
+    const index = await cacheIndex(dir);
+    const e = index[key];
+    if (!e) return false;
+    const buf = new Uint8Array(await (await (await dir.getFileHandle(key + ".bin")).getFile()).arrayBuffer());
+    let o = 0;
+    const segData = e.sizes.map((n) => { const d = buf.subarray(o, o + n); o += n; return d; });
+    if (o !== buf.length) return false;
+    Object.assign(clip, { segs: e.segs, segData, segDone: {}, segSpeed: {}, hasAudio: e.hasAudio,
+      duration: e.duration || clip.duration, status: "ready", pct: 100, cached: "loaded", cacheBytes: buf.length });
+    e.usedAt = Date.now();
+    await cacheWriteFile(dir, "index.json", JSON.stringify(index));
+    return true;
+  } catch { return false; }
+}
+async function cacheSave(clip) {
+  const dir = await cacheDir;
+  if (!dir || !clip.segs || !clip.segData || clip.segData.length !== clip.segs.length) return;
+  const key = cacheKey(clip.file);
+  try {
+    const sizes = clip.segData.map((d) => d.length);
+    const bytes = sizes.reduce((a, b) => a + b, 0);
+    const index = await cacheIndex(dir);
+    // Make room: drop least recently used previews past the cap.
+    let total = Object.values(index).reduce((a, e) => a + e.bytes, 0) + bytes;
+    for (const [k, e] of Object.entries(index).sort((a, b) => a[1].usedAt - b[1].usedAt)) {
+      if (total <= CACHE_MAX) break;
+      try { await dir.removeEntry(k + ".bin"); } catch {}
+      delete index[k];
+      total -= e.bytes;
+    }
+    if (bytes > CACHE_MAX) return;
+    await cacheWriteFile(dir, key + ".bin", new Blob(clip.segData));
+    index[key] = { name: clip.file.name, segs: clip.segs, sizes, bytes, hasAudio: clip.hasAudio,
+      duration: clip.duration, usedAt: Date.now() };
+    await cacheWriteFile(dir, "index.json", JSON.stringify(index));
+    clip.cached = "saved";
+    clip.cacheBytes = bytes;
+  } catch { /* storage full or blocked: just don't cache */ }
+}
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
@@ -644,6 +716,7 @@ function maybeAutoplay(c) {
   if (c.wait <= 0) {
     c.autoplay = false;
     c.wait = 0;
+    if (c.playAt == null) c.playAt = (performance.now() - c.addedAt) / 1000;
     v.play().catch(() => {});
   }
   paintTags();
@@ -894,7 +967,10 @@ function planSegments(duration) {
   const out = [];
   let s = 0;
   while (s < duration - 0.01) {
-    const len = Math.min(out.length ? SEGMENT : FIRST_SEGMENT, duration - s);
+    // Short first segments: the first picture comes after 1 s of footage is
+    // prepared, and playback can start once the next few seconds are ready.
+    const want = out.length === 0 ? FIRST_SEGMENT : out.length === 1 ? RAMP_SEGMENT : SEGMENT;
+    const len = Math.min(want, duration - s);
     out.push([s, len]);
     s += len;
   }
@@ -1023,6 +1099,7 @@ async function transcode(clip) {
       clip.pct = 100;
       clip.status = "ready";
       clip.readyAt = (performance.now() - clip.addedAt) / 1000;
+      cacheSave(clip);
       if (clip === activeClip) pumpAppend(clip);
     } else {
       const ff = pool[0].ff;
@@ -1119,7 +1196,7 @@ async function classify(clip) {
   clip.duration = info ? info.duration : 0;
   const v = info && info.video;
 
-  if (CPU_ONLY && isolated) { clip.status = "queued"; return; }
+  if (CPU_ONLY && isolated) { if (!(await cacheLoad(clip))) clip.status = "queued"; return; }
 
   // ?fast: try the WebCodecs fast path before the browser's own player.
   const hwFirst = v && !v.unsupported && glOK && !HW_OFF && FAST_FIRST &&
@@ -1150,6 +1227,7 @@ async function classify(clip) {
     return;
   }
   if (!hwFirst && v && !v.unsupported && glOK && !HW_OFF && (await tryHw())) return;
+  if (await cacheLoad(clip)) return;   // prepared before: instant
   if (isolated) clip.status = "queued";
   else {
     clip.status = "failed";
@@ -1343,6 +1421,7 @@ if (params.has("diag")) {
       }
       lines.push("<video> can play it: " + (nativeResult.get(c) || "test after prep"));
       if (c.nativeCheck) lines.push("native:   " + c.nativeCheck);
+      if (c.cached) lines.push("cache:    " + (c.cached === "loaded" ? "opened from saved preview" : "preview saved") + " (" + (c.cacheBytes / 1e6).toFixed(1) + " MB)");
       if (c.probeTime != null) lines.push("open:     index read in " + c.probeTime.toFixed(1) + "s (" + demuxReads.n + " reads so far, " + (demuxReads.ms / Math.max(1, demuxReads.n) / 1000).toFixed(1) + "s avg)");
       if (READ_TEST) {
         if (!c.readTest && c.status === "working") c.readTest0 = ["waits until prep finishes"];
@@ -1357,7 +1436,7 @@ if (params.has("diag")) {
       lines.push(
         "cpu detail:",
         "  engines:       " + ENGINES + " × " + dec + " decode threads" + (c.safeMode ? " (safe mode)" : "") + " · cores reported " + (navigator.hardwareConcurrency || "?") + (navigator.deviceMemory ? " · RAM ≥" + navigator.deviceMemory + " GB" : ""),
-        "  engine load:   " + (c.engineWait != null ? c.engineWait.toFixed(1) + "s" : "-") + "   first picture " + (c.firstPicture ? c.firstPicture.toFixed(1) + "s" : "-") + "   all ready " + (c.readyAt ? c.readyAt.toFixed(1) + "s" : "-"),
+        "  engine load:   " + (c.engineWait != null ? c.engineWait.toFixed(1) + "s" : "-") + "   first picture " + (c.firstPicture ? c.firstPicture.toFixed(1) + "s" : "-") + "   plays " + (c.playAt != null ? c.playAt.toFixed(1) + "s" : "-") + "   all ready " + (c.readyAt ? c.readyAt.toFixed(1) + "s" : "-"),
         "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
         "  disk reads:    " + readStats.n + (readStats.n ? " × 32 MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
