@@ -1,0 +1,89 @@
+--- a/fftools/ffmpeg.c	2026-12-08 08:34:24.418326054 +0000
++++ b/fftools/ffmpeg.c	2026-12-08 08:47:59.328151857 +0000
+@@ -81,6 +81,7 @@
+ #if CONFIG_MEDIACODEC
+ #include "compat/android/binder.h"
+ #endif
++#include <emscripten.h>
+ #include "ffmpeg.h"
+ #include "ffmpeg_sched.h"
+ #include "ffmpeg_utils.h"
+@@ -583,6 +584,11 @@
+     }
+ }
+ 
++/* ffmpeg.wasm: progress callback into the JS bindings. */
++EM_JS(void, send_progress, (double progress, double time), {
++    Module.receiveProgress(progress, time);
++});
++
+ static void print_report(int is_last_report, int64_t timer_start, int64_t cur_time, int64_t pts)
+ {
+     AVBPrint buf, buf_script;
+@@ -718,7 +724,8 @@
+     av_bprintf(&buf, " elapsed=%"PRId64":%02d:%02d.%02d", hours, mins, secs, ms / 10);
+ 
+     if (print_stats || is_last_report) {
+-        const char end = is_last_report ? '\n' : '\r';
++        // ffmpeg.wasm: always end with a newline so every report reaches the log callback.
++        const char end = '\n';
+         if (print_stats==1 && AV_LOG_INFO > av_log_get_level()) {
+             fprintf(stderr, "%s    %c", buf.str, end);
+         } else
+@@ -728,6 +735,15 @@
+     }
+     av_bprint_finalize(&buf, NULL);
+ 
++    if (pts != AV_NOPTS_VALUE) {
++        int64_t duration = -1;
++        for (int i = 0; i < nb_input_files; i++)
++            if (input_files[i]->ctx->duration > duration)
++                duration = input_files[i]->ctx->duration;
++        if (duration > 0)
++            send_progress(is_last_report ? 1.0 : (double)FFABS(pts) / (double)duration, (double)FFABS(pts));
++    }
++
+     if (progress_avio) {
+         av_bprintf(&buf_script, "progress=%s\n",
+                    is_last_report ? "end" : "continue");
+@@ -992,10 +1008,32 @@
+ #endif
+ }
+ 
+-int main(int argc, char **argv)
++EM_JS(void, set_ret, (int ret), { Module.ret = ret; });
++
++/* ffmpeg.wasm: reset globals so ffmpeg() can run many times in one instance. */
++static void init_globals(void)
++{
++    atomic_store(&nb_output_dumped, 0);
++    progress_avio = NULL;
++    input_files = NULL;   nb_input_files = 0;
++    output_files = NULL;  nb_output_files = 0;
++    filtergraphs = NULL;  nb_filtergraphs = 0;
++    decoders = NULL;      nb_decoders = 0;
++    received_sigterm = 0;
++    received_nb_signals = 0;
++    atomic_store(&transcode_init_done, 0);
++    ffmpeg_exited = 0;
++    copy_ts_first_pts = AV_NOPTS_VALUE;
++}
++
++/* ffmpeg.wasm: main() renamed so the JS bindings can call it repeatedly. */
++int ffmpeg(int argc, char **argv);
++int ffmpeg(int argc, char **argv)
+ {
+     Scheduler *sch = NULL;
+ 
++    init_globals();
++
+     int ret;
+     BenchmarkTimeStamps ti;
+ 
+@@ -1068,5 +1106,6 @@
+     av_log(NULL, AV_LOG_VERBOSE, "\n");
+     av_log(NULL, AV_LOG_VERBOSE, "Exiting with exit code %d\n", ret);
+ 
++    set_ret(ret);
+     return ret;
+ }

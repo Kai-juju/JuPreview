@@ -118,6 +118,8 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 - Troubleshooting switches: `?diag` shows a live panel (decoded fps, upload
   time, frame format, whether the browser can play the file itself);
   `?fast` tries the WebCodecs fast path before the browser's own player.
+  `?newcore` uses the slim custom decoder build in `vendor/core-next` (see
+  `tools/core-build/README.md`).
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
@@ -135,4 +137,6 @@ coi-serviceworker.min.js   enables multithreading on GitHub Pages
 luts/                      Canon's official WideDR cube (the default 709 view)
 vendor/ffmpeg/             @ffmpeg/ffmpeg 0.12.15 (ESM)
 vendor/core/               @ffmpeg/core-mt 0.12.10 (the actual decoder, 32.7 MB)
+vendor/core-next/          custom slim core: FFmpeg master + wasm SIMD, R5/FX formats (7 MB)
+tools/core-build/          how vendor/core-next is built
 ```

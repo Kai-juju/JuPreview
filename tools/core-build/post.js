@@ -1,0 +1,1 @@
+FS.filesystems = { MEMFS: MEMFS, WORKERFS: WORKERFS };
