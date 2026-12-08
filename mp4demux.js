@@ -9,8 +9,33 @@
 const td = new TextDecoder("latin1");
 const fourcc = (dv, o) => td.decode(new Uint8Array(dv.buffer, dv.byteOffset + o, 4));
 
+/* On some laptops every read of a dropped file costs ~2 s regardless of size,
+ * so the first and last 2 MB (where the index lives) are each read once and
+ * the small header reads are served from them. */
+const HEAD = 2 * 1024 * 1024;
+const heads = new WeakMap(), tails = new WeakMap();
+export const demuxReads = { n: 0, ms: 0 };
+async function rawRead(file, start, end) {
+  const t0 = performance.now();
+  const buf = await file.slice(start, end).arrayBuffer();
+  demuxReads.n++; demuxReads.ms += performance.now() - t0;
+  return buf;
+}
 async function readRange(file, start, len) {
-  return new DataView(await file.slice(start, start + len).arrayBuffer());
+  if (start + len <= HEAD) {
+    let head = heads.get(file);
+    if (!head) heads.set(file, head = rawRead(file, 0, Math.min(file.size, HEAD)));
+    const buf = await head;
+    if (start + len <= buf.byteLength) return new DataView(buf, start, len);
+  }
+  // Index at the end (re-wrapped files): read the last 2 MB once as well.
+  const tailStart = Math.max(0, file.size - HEAD);
+  if (start >= tailStart && start + len <= file.size) {
+    let tail = tails.get(file);
+    if (!tail) tails.set(file, tail = rawRead(file, tailStart, file.size));
+    return new DataView(await tail, start - tailStart, len);
+  }
+  return new DataView(await rawRead(file, start, start + len));
 }
 
 /* Walk sibling boxes inside dv[start, end). Yields {type, start, size, hdr}. */

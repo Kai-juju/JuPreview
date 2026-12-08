@@ -129,6 +129,12 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   preparation anyway, it pauses and resumes the same way. `?diag` has a
   "cpu detail" block: engine timings, buffer, stalls, disk read speed and
   per-segment speed.
+- File reads (Alpha 1.5.4): some Windows laptops pay ~2 s per read of a
+  dropped file. The decoder reads 32 MB blocks, and a helper thread reads the
+  next two blocks while the current one decodes. Opening a clip reads the
+  first/last 2 MB once. Where the browser has no HEVC decoder at all, the
+  native-player probe is skipped. `?diag&readtest` times reads at several
+  sizes once a clip is prepared.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
