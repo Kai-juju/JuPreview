@@ -29,14 +29,14 @@ const els = {
   notice: $("notice"), transport: $("transport"),
   playBtn: $("playBtn"), tc: $("tc"), seek: $("seek"),
   lutLog: $("lutLog"), lut709: $("lut709"), lutName: $("lutName"),
-  cubeBtn: $("cubeBtn"), dlBtn: $("dlBtn"), anaBtn: $("anaBtn"), buildTag: $("buildTag"),
+  cubeBtn: $("cubeBtn"), anaBtn: $("anaBtn"), buildTag: $("buildTag"),
   canvas: $("glCanvas"), fallbackVideo: $("fallbackVideo"),
   viewport: $("viewport"),
 };
 
 const cores = Math.min(navigator.hardwareConcurrency || 4, 8);
 const isolated = !!window.crossOriginIsolated;
-const PREVIEW_HEIGHT = 720; // 720 = faster prep; raise to 1080 for a sharper proxy
+const PREVIEW_HEIGHT = 720; // 720 = faster prep; raise to 1080 for a sharper picture
 const ANAMORPHIC_FACTOR = 1.5; // horizontal desqueeze applied by the 1.5× button
 const DEFAULT_LUT_URL = "luts/CinemaGamut_CanonLog3-to-BT709_WideDR_33_FF_Ver_2_0.cube";
 const DEFAULT_LUT_LABEL = "Canon WideDR (official .cube)";
@@ -443,7 +443,6 @@ function startPlayback(c, fresh = true) {
       destroyHw();
       hwPlayer = makeHwPlayer(c);
     }
-    els.dlBtn.style.display = "none";
     if (fresh) hwPlayer.play();
     if (rafId === null) draw();
     tick();
@@ -459,7 +458,6 @@ function startPlayback(c, fresh = true) {
     target.src = c.playUrl;
     target.load();
   }
-  els.dlBtn.style.display = c.blob || (c.status === "ready" && c.segData) ? "" : "none";
   if (fresh) target.play().catch(() => {});
   if (glOK && rafId === null) draw();
 }
@@ -768,29 +766,8 @@ async function transcode(clip) {
   }
   renderClips();
   if (clip === activeClip) {
-    if (attachedClip === clip && clip.status === "ready") {
-      els.dlBtn.style.display = "";   // already playing — don't restart it
-    } else selectClip(clip);
-  }
-}
-
-/* Save proxy for a streamed clip: join its segments (stream copy, fast). */
-async function buildProxy(c) {
-  if (currentJob) { notify("Wait for the clips still preparing to finish, then save the proxy.", 6000); return null; }
-  await initEngine();
-  const names = [];
-  try {
-    for (let i = 0; i < c.segData.length; i++) {
-      names.push(`p${i}.mp4`);
-      await ffmpeg.writeFile(names[i], c.segData[i].slice()); // copy: writeFile transfers its buffer
-    }
-    await ffmpeg.writeFile("list.txt", names.map((n) => `file '${n}'`).join("\n"));
-    const ret = await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "proxy.mp4"]);
-    if (ret !== 0) throw new Error("join failed");
-    const data = await ffmpeg.readFile("proxy.mp4");
-    return new Blob([data.buffer], { type: "video/mp4" });
-  } finally {
-    for (const n of [...names, "list.txt", "proxy.mp4"]) { try { await ffmpeg.deleteFile(n); } catch {} }
+    if (attachedClip === clip && clip.status === "ready") pumpAppend(clip); // already playing — don't restart it
+    else selectClip(clip);
   }
 }
 
@@ -925,25 +902,6 @@ function tick() {
 video.addEventListener("timeupdate", tick);
 video.addEventListener("loadedmetadata", tick);
 els.fallbackVideo.addEventListener("timeupdate", tick);
-
-els.dlBtn.addEventListener("click", async () => {
-  const c = activeClip;
-  if (!c) return;
-  let blob = c.blob;
-  if (!blob && c.segData && c.status === "ready") {
-    const label = els.dlBtn.textContent;
-    els.dlBtn.textContent = "Saving…";
-    try { blob = c.blob = await buildProxy(c); }
-    catch { notify("Couldn't build the proxy file.", 6000); }
-    finally { els.dlBtn.textContent = label; }
-  }
-  if (!blob) return;
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = c.file.name.replace(/\.[^.]+$/, "") + "_proxy.mp4";
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-});
 
 window.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
