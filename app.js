@@ -51,6 +51,7 @@ const FULL_RATE = new URLSearchParams(location.search).has("full");
 // R5 / FX formats only) before it becomes the default.
 const NEW_CORE = new URLSearchParams(location.search).has("newcore");   // force the custom build
 const OLD_CORE = new URLSearchParams(location.search).has("oldcore");   // force the stock build
+const NO_SLICE = new URLSearchParams(location.search).has("noslice");   // lite mode without slice threads
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
@@ -628,7 +629,12 @@ function bufferWait(c, v) {
   if (!c.speed) return Infinity;
   const decodeLeft = (c.duration - end) / Math.max(c.speed, 0.05);
   const playLeft = c.duration - cur;
-  return Math.max(end - cur >= 1.5 ? 0 : 1.5, decodeLeft + 1 - playLeft);
+  // Footage arrives a segment at a time: hold enough to cover the time the
+  // next segment takes to prepare, or playback catches up at its boundary.
+  const next = c.segs && c.segData && c.segs[c.segData.length];
+  const need = Math.max(1.5, next ? 0.9 * next[1] / Math.max(c.speed, 0.05) : 0);
+  const ahead = end - cur;
+  return Math.max(ahead >= need ? 0 : need - ahead, decodeLeft + 1 - playLeft);
 }
 function maybeAutoplay(c) {
   if (!c.autoplay || c !== activeClip || attachedClip !== c) return;
@@ -700,7 +706,7 @@ for (const v of [video, els.fallbackVideo]) {
     }
     // Ran out of prepared footage: pause and resume once it can play through.
     const c = attachedClip;
-    if (c && c.status === "working" && v.currentTime < c.duration - 0.2) {
+    if (c && c.status === "working" && !v.paused && v.currentTime < c.duration - 0.2) {
       c.stalls = (c.stalls || 0) + 1;
       v.pause();
       c.autoplay = true;
@@ -841,6 +847,10 @@ function killEngines() {
   enginesReady = null;
 }
 
+function useSlices(clip, lite = clip.lite) {
+  return !!lite && !NO_SLICE && !clip.safeMode && clip.core === CORE_NEXT;
+}
+
 function encodeArgs(clip, inPath, out, seg, n = 1, lite = clip.lite) {
   // Frame-threaded HEVC decode scales almost linearly up to ~4 threads
   // (7.5 / 9.9 / 13.4 fps at 2 / 3 / 4 on 4 cores); with several engines the
@@ -848,10 +858,15 @@ function encodeArgs(clip, inPath, out, seg, n = 1, lite = clip.lite) {
   const dec = clip.safeMode ? 1 :
     n > 1 ? Math.max(2, Math.floor(cores / n)) : Math.min(12, Math.max(4, cores));
   const enc = clip.safeMode ? 1 : 2;                  // x264 (never the bottleneck here)
+  // Lite decodes a chain of I and P frames, each needing the one before, so
+  // frame threads mostly wait. R5 frames are 8 independent slices, and the
+  // custom build (FFmpeg master) can decode those side by side instead:
+  // natively 1.8x faster than frame threads for lite, bit-identical output.
+  const slices = useSlices(clip, lite);
   return [
     "-filter_threads", "1",
-    "-thread_type", "frame",
-    "-threads", String(dec),
+    "-thread_type", slices ? "slice" : "frame",
+    "-threads", String(slices ? Math.min(dec, 8) : dec),
     // Lite: decode only I and P frames (~8 fps picture, ~20% less work), used
     // for the first segment and wherever this machine can't keep up otherwise.
     ...(lite ? ["-skip_frame", "noref"] : []),
@@ -973,12 +988,15 @@ async function transcode(clip) {
           const t0 = performance.now();
           const out = `seg${i}.mp4`;
           const ret = await e.ff.exec(encodeArgs(clip, inPath, out, seg, n, lite));
-          (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sec: (performance.now() - t0) / 1000 });
+          (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sl: useSlices(clip, lite), sec: (performance.now() - t0) / 1000 });
           // Combined speed across engines decides the next segments' mode:
           // stay in lite unless full frame rate would still beat real time.
           clip.segSpeed[slot] = seg[1] / ((performance.now() - t0) / 1000);
           clip.speed = Object.values(clip.segSpeed).reduce((a, b) => a + b, 0);
-          if (!FULL_RATE) clip.lite = lite ? clip.speed / 1.2 < 1.05 : clip.speed < 1.0;
+          // Full rate decodes 3x the frames; with slice threads lite runs ~2.2x
+          // faster than full natively, otherwise ~1.2x.
+          const fullCost = useSlices(clip, true) ? 2.2 : 1.2;
+          if (!FULL_RATE) clip.lite = lite ? clip.speed / fullCost < 1.05 : clip.speed < 1.0;
           if (ret !== 0) throw new Error("decode failed");
           const data = await e.ff.readFile(out);
           try { await e.ff.deleteFile(out); } catch {}
@@ -1311,7 +1329,7 @@ if (params.has("diag")) {
     if (c) {
       const v = c.info && c.info.video;
       lines.push("clip:     " + c.file.name + " · " + c.status);
-      if (c.speed) lines.push("cpu path: " + c.speed.toFixed(2) + "x real time · " + (c.lite ? "lite (I+P frames)" : "full frame rate") + " · " + Math.min(12, Math.max(4, cores)) + " decode threads");
+      if (c.speed) lines.push("cpu path: " + c.speed.toFixed(2) + "x real time · " + (c.lite ? "lite (I+P frames)" : "full frame rate") + " · " + (useSlices(c) ? Math.min(8, Math.min(12, Math.max(4, cores))) + " slice threads" : Math.min(12, Math.max(4, cores)) + " frame threads"));
       if (v) lines.push("codec:    " + v.codec + " · " + v.width + "x" + v.height + (v.chroma ? " · " + v.chroma + " " + v.bitDepth + "-bit" : ""));
       if (c.hwConfig) lines.push("decoder:  " + c.hwConfig.hardwareAcceleration);
       if (!nativeResult.has(c) && c.status !== "working") {   // don't compete with the decoder for the disk
@@ -1340,7 +1358,7 @@ if (params.has("diag")) {
         "  disk reads:    " + readStats.n + (readStats.n ? " × 32 MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
         "  decoder waited for disk: " + (readStats.wait / 1000).toFixed(1) + "s",
         "  segments (#, engine, length, mode, time, speed):",
-        ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? "lite" : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
+        ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? (g.sl ? "lite/sl" : "lite") : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
       );
     }
     if (hwPlayer) {
