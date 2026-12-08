@@ -10,8 +10,12 @@ machine; the site is just static files.
 ## What it does
 
 - **Drop any clip** (or several — they queue). Normal files (8-bit H.264, or
-  HEVC where the machine can decode it) play instantly, untouched.
-- **C-Log HEVC 4:2:2 10-bit, fast path (Alpha 1.3):** on computers whose
+  HEVC where the machine can decode it) play instantly, untouched. Since
+  Alpha 1.4.4 this includes Canon HEVC 4:2:2 wherever the browser's own
+  player can decode it (Chrome on recent Intel laptops): the browser's media
+  pipeline reads the file far more efficiently than page code can.
+- **C-Log HEVC 4:2:2 10-bit, fast path (Alpha 1.3):** when the browser's own
+  player can't take the clip but the computer's
   graphics chip can decode it (Intel Gen10+ in Chrome on Windows, Apple
   Silicon Macs), the clip plays **instantly** at full resolution — JuPreview
   reads the file straight off disk and hands it to the browser's WebCodecs
@@ -108,7 +112,7 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 - `FIRST_SEGMENT` / `SEGMENT` in `app.js` — fallback segment lengths.
 - Troubleshooting switches: `?diag` shows a live panel (decoded fps, upload
   time, frame format, whether the browser can play the file itself);
-  `?native` tries the browser's own player before the fast path.
+  `?fast` tries the WebCodecs fast path before the browser's own player.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
