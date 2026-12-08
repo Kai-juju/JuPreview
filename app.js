@@ -2,15 +2,22 @@
  * Everything runs locally in the browser; files never upload anywhere.
  *
  * Pipeline:
- *   1. Try native playback (8-bit H.264, HEVC on machines with the codec).
- *   2. Otherwise decode with ffmpeg.wasm (multithreaded via COOP/COEP shim):
- *      HEVC 4:2:2 10-bit / ProRes -> 1080p H.264 proxy -> instant playback.
- *   3. Frames render through WebGL2 with a C-Log3 / Cinema Gamut -> Rec.709
+ *   1. Read the MP4/MOV index (moov) straight from disk — no media loaded.
+ *   2. Fast path: Canon HEVC 4:2:2 10-bit goes to the browser's WebCodecs
+ *      decoder, which uses the GPU's video engine (Intel Gen10+, Apple
+ *      Silicon). Plays instantly at full resolution, LPCM audio via Web Audio.
+ *   3. Normal files (8-bit H.264, HEVC Main) play in a plain <video>.
+ *   4. Everything else is decoded by ffmpeg.wasm in short segments that
+ *      stream into Media Source Extensions, so playback starts after the
+ *      first few seconds instead of after the whole clip.
+ *   5. Frames render through WebGL2 with a C-Log3 / Cinema Gamut -> Rec.709
  *      transform (constants verified against colour-science to 1e-14),
  *      or through any user-loaded .cube LUT.
  */
 
 import { FFmpeg } from "./vendor/ffmpeg/index.js";
+import { demux } from "./mp4demux.js";
+import { HwPlayer, decoderConfig } from "./hwplayer.js";
 
 /* ── DOM ─────────────────────────────────────────────── */
 const $ = (id) => document.getElementById(id);
@@ -33,6 +40,13 @@ const PREVIEW_HEIGHT = 720; // 720 = faster prep; raise to 1080 for a sharper pr
 const ANAMORPHIC_FACTOR = 1.5; // horizontal desqueeze applied by the 1.5× button
 const DEFAULT_LUT_URL = "luts/CinemaGamut_CanonLog3-to-BT709_WideDR_33_FF_Ver_2_0.cube";
 const DEFAULT_LUT_LABEL = "Canon WideDR (official .cube)";
+const FIRST_SEGMENT = 3;   // seconds prepared before playback starts (fallback path)
+const SEGMENT = 6;         // seconds per segment after that
+// Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
+// WebCodecs can handle (used for testing on machines without HEVC hardware).
+const params = new URLSearchParams(location.search);
+const HW_OFF = params.has("nohw");
+const HW_ALL = params.has("wc");
 
 /* ── notices ─────────────────────────────────────────── */
 let noticeTimer = null;
@@ -168,19 +182,34 @@ if (!glOK) {
 
 /* render loop */
 let rafId = null;
+let hwPlayer = null;       // active fast-path player, when the selected clip uses it
+let lastDrawn = null;
+let redraw = true;          // set when LUT / desqueeze change while paused
 function draw() {
   rafId = requestAnimationFrame(draw);
-  if (!glOK || video.readyState < 2 || !video.videoWidth) return;
-  const tw = Math.round(video.videoWidth * desqueeze);
-  if (els.canvas.width !== tw || els.canvas.height !== video.videoHeight) {
+  if (!glOK) return;
+  let src, w, h;
+  if (hwPlayer) {
+    src = hwPlayer.frame();
+    if (!src) return;
+    w = src.displayWidth; h = src.displayHeight;
+    if (src === lastDrawn && !redraw) return;   // same frame, nothing changed
+  } else {
+    if (video.readyState < 2 || !video.videoWidth) return;
+    src = video; w = video.videoWidth; h = video.videoHeight;
+  }
+  lastDrawn = src;
+  redraw = false;
+  const tw = Math.round(w * desqueeze);
+  if (els.canvas.width !== tw || els.canvas.height !== h) {
     els.canvas.width = tw;
-    els.canvas.height = video.videoHeight;
+    els.canvas.height = h;
     gl.viewport(0, 0, els.canvas.width, els.canvas.height);
   }
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, videoTex);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, src);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
@@ -203,6 +232,7 @@ function uploadCubeTexture({ N, rgba }) {
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, N, N, N, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
   gl.uniform1f(uLutN, N);
+  redraw = true;
 }
 
 async function loadDefaultLut() {
@@ -225,6 +255,7 @@ async function loadDefaultLut() {
 function applyMode() {
   if (!glOK) return;
   gl.uniform1i(uMode, showing709 ? lutMode : 0);
+  redraw = true;
   els.lutLog.classList.toggle("on", !showing709);
   els.lut709.classList.toggle("on", showing709);
 }
@@ -295,6 +326,7 @@ els.lutName.addEventListener("click", () => {
 function applyDesqueeze() {
   els.anaBtn.classList.toggle("on", desqueeze !== 1);
   els.fallbackVideo.style.transform = desqueeze === 1 ? "" : `scaleX(${desqueeze})`;
+  redraw = true;
   // canvas path picks the new width up on the next drawn frame
 }
 els.anaBtn.textContent = ANAMORPHIC_FACTOR + "×";
@@ -322,28 +354,40 @@ function renderClips() {
   for (const c of clips) {
     const b = document.createElement("button");
     b.className = "clip" + (c === activeClip ? " active" : "");
+    const streaming = c.status === "working" && c.segData && c.segData.length;
     const chip =
+      c.status === "hw"      ? `<span class="chip native" title="Decoded by this computer's graphics chip — no preparation needed">instant</span>` :
       c.status === "ready"   ? `<span class="chip ready">ready</span>` :
       c.status === "native"  ? `<span class="chip native">plays natively</span>` :
+      streaming              ? `<span class="chip working">playable · ${c.pct}% ready</span>` :
       c.status === "working" ? `<span class="chip working">preparing ${c.pct}%</span>` :
       c.status === "queued"  ? `<span class="chip queued">queued</span>` :
       c.status === "probing" ? `<span class="chip queued">checking</span>` :
                                `<span class="chip failed">failed</span>`;
-    b.innerHTML = `<div class="name">${c.file.name}</div>
-      <div class="meta">${chip}<span>${fmtSize(c.file.size)}</span></div>
-      ${c.status === "working" ? `<div class="bar"><i style="width:${c.pct}%"></i></div>` : ""}`;
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = c.file.name;
+    b.appendChild(name);
+    b.insertAdjacentHTML("beforeend", `<div class="meta">${chip}<span>${fmtSize(c.file.size)}</span></div>
+      ${c.status === "working" ? `<div class="bar"><i style="width:${c.pct}%"></i></div>` : ""}`);
     b.addEventListener("click", () => selectClip(c));
     els.clipList.appendChild(b);
   }
 }
 
+const playable = (c) =>
+  c.status === "ready" || c.status === "native" || c.status === "hw" ||
+  (c.status === "working" && c.segData && c.segData.length > 0);
+
 function selectClip(c) {
+  const changed = activeClip !== c;
   activeClip = c;
   renderClips();
   els.empty.style.display = "none";
-  if (c.status === "ready" || c.status === "native") {
+  if (playable(c)) {
     els.prep.style.display = "none";
-    startPlayback(c);
+    startPlayback(c, changed || !c.started);
+    c.started = true;
   } else if (c.status === "failed") {
     stopPlayback();
     els.prep.style.display = "none";
@@ -351,23 +395,76 @@ function selectClip(c) {
   } else {
     stopPlayback();
     els.prep.style.display = "flex";
+    els.prepPct.textContent = (c.pct || 0) + "%";
+    els.prepSpeed.textContent = "";
     els.prepWhat.textContent =
-      c.status === "queued" ? "Waiting for the engine…" : "Preparing preview…";
+      c.status === "queued" ? "Waiting for the engine…" :
+      c.status === "probing" ? "Checking clip…" : "Preparing the first few seconds…";
   }
 }
 
-function startPlayback(c) {
+/* ── playback targets ────────────────────────────────── */
+let attachedClip = null;   // clip whose stream is attached to the <video>
+
+function destroyHw() {
+  if (!hwPlayer) return;
+  hwPlayer.destroy();
+  hwPlayer = null;
+  lastDrawn = null;
+}
+
+function makeHwPlayer(c) {
+  const p = new HwPlayer(c.file, c.info, c.hwConfig);
+  p.clip = c;
+  p.addEventListener("play", () => (els.playBtn.textContent = "❚❚"));
+  p.addEventListener("pause", () => (els.playBtn.textContent = "▶"));
+  p.addEventListener("ended", () => (els.playBtn.textContent = "▶"));
+  p.addEventListener("timeupdate", tick);
+  p.addEventListener("error", () => {
+    // GPU decoder refused this clip after all: fall back to ffmpeg.wasm.
+    if (hwPlayer === p) destroyHw();
+    c.status = isolated ? "queued" : "failed";
+    c.error = "This file needs the decoder, which needs one page reload to enable. Reload and drop it again.";
+    notify("Fast preview couldn't decode this clip on this computer — preparing it the slower way instead.", 8000);
+    renderClips();
+    if (c === activeClip) selectClip(c);
+    pump();
+  });
+  if (p.silentReason) notify("Fast preview plays this clip without sound (its audio format isn't supported here).", 6000);
+  return p;
+}
+
+function startPlayback(c, fresh = true) {
   els.transport.style.display = "flex";
+  if (c.status === "hw") {
+    video.pause();
+    els.fallbackVideo.pause();
+    if (!hwPlayer || hwPlayer.clip !== c) {
+      destroyHw();
+      hwPlayer = makeHwPlayer(c);
+    }
+    els.dlBtn.style.display = "none";
+    if (fresh) hwPlayer.play();
+    if (rafId === null) draw();
+    tick();
+    return;
+  }
+  destroyHw();
   const target = glOK ? video : els.fallbackVideo;
-  if (target.src !== c.playUrl) {
+  if (c.segData) {
+    if (attachedClip !== c) attachStream(c, target);
+    else pumpAppend(c);
+  } else if (target.src !== c.playUrl) {
+    attachedClip = null;
     target.src = c.playUrl;
     target.load();
   }
-  els.dlBtn.style.display = c.blob ? "" : "none";
-  target.play().catch(() => {});
+  els.dlBtn.style.display = c.blob || (c.status === "ready" && c.segData) ? "" : "none";
+  if (fresh) target.play().catch(() => {});
   if (glOK && rafId === null) draw();
 }
 function stopPlayback() {
+  if (hwPlayer) hwPlayer.pause();
   (glOK ? video : els.fallbackVideo).pause();
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
   clearCanvas();
@@ -376,6 +473,53 @@ function clearCanvas() {
   if (!glOK) return;
   gl.clearColor(0, 0, 0, 0);
   gl.clear(gl.COLOR_BUFFER_BIT);
+  lastDrawn = null;
+}
+
+/* ── streamed proxies (Media Source Extensions) ──────── */
+function attachStream(c, target) {
+  const ms = new MediaSource();
+  const url = URL.createObjectURL(ms);
+  c.ms = ms; c.sb = null; c.appended = 0;
+  attachedClip = c;
+  ms.addEventListener("sourceopen", () => {
+    URL.revokeObjectURL(url);
+    if (c.ms !== ms) return;
+    try {
+      ms.duration = c.duration;
+      const mime = `video/mp4; codecs="avc1.42E01F${c.hasAudio ? ",mp4a.40.2" : ""}"`;
+      c.sb = ms.addSourceBuffer(mime);
+      c.sb.mode = "segments";
+      c.sb.addEventListener("updateend", () => pumpAppend(c));
+      pumpAppend(c);
+    } catch (e) {
+      console.error(e);
+      notify("This browser couldn't play the streamed preview.", 8000);
+    }
+  }, { once: true });
+  target.src = url;
+}
+function pumpAppend(c) {
+  const ms = c.ms, sb = c.sb;
+  if (!ms || !sb || ms.readyState !== "open" || sb.updating) return;
+  if (c.appended < c.segData.length) {
+    const i = c.appended++;
+    try {
+      sb.timestampOffset = c.segs[i][0];
+      sb.appendBuffer(c.segData[i]);
+    } catch (e) { console.error(e); }
+    return;
+  }
+  if (c.status === "ready") { try { ms.endOfStream(); } catch {} }
+}
+// Segment joins can leave a few-millisecond hole; step over it instead of stalling.
+for (const v of [video, els.fallbackVideo]) {
+  v.addEventListener("waiting", () => {
+    const b = v.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (b.start(i) > v.currentTime && b.start(i) - v.currentTime < 0.5) { v.currentTime = b.start(i) + 0.001; return; }
+    }
+  });
 }
 
 /* ── native playability probe ────────────────────────── */
@@ -417,7 +561,6 @@ function paintPrep() {
   const secs = jobStart ? Math.round((performance.now() - jobStart) / 1000) : 0;
   const bits = [];
   if (j.safeMode) bits.push("safe mode");
-  if (lastFrame) bits.push(`frame ${lastFrame}`);
   bits.push(`${secs}s elapsed`);
   if (lastSpeed) bits.push(`${lastSpeed} realtime`);
   els.prepSpeed.textContent = bits.join(" · ");
@@ -440,11 +583,21 @@ function initEngine() {
     if (fr) {
       const n = +fr[1];
       if (n > lastFrame) { lastFrame = n; lastAdvance = performance.now(); }
-      if (currentJob === activeClip) paintPrep();
     }
+    const tm = message.match(/time=\s*(\d+):(\d+):([\d.]+)/);
+    const j = currentJob;
+    if (tm && j && j.segs) {
+      const t = +tm[1] * 3600 + +tm[2] * 60 + +tm[3];
+      const seg = j.segs[j.nextSeg];
+      if (seg) {
+        j.pct = Math.max(0, Math.min(99, Math.round(((seg[0] + Math.min(t, seg[1])) / j.duration) * 100)));
+        renderClips();
+      }
+    }
+    if (j && j === activeClip) paintPrep();
   });
   ffmpeg.on("progress", ({ progress }) => {
-    if (!currentJob) return;
+    if (!currentJob || currentJob.segs) return;   // streamed jobs track % from the log
     const pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
     currentJob.pct = pct;
     if (currentJob === activeClip) paintPrep();
@@ -465,11 +618,58 @@ function initEngine() {
   return engineReady;
 }
 
+function encodeArgs(clip, inPath, out, seg) {
+  const dec = clip.safeMode ? 1 : Math.min(4, cores); // frame-threaded HEVC decode
+  const enc = clip.safeMode ? 1 : 2;                  // x264 (never the bottleneck here)
+  return [
+    "-filter_threads", "1",
+    "-thread_type", "frame",
+    "-threads", String(dec),
+    ...(seg ? ["-ss", seg[0].toFixed(3), "-t", seg[1].toFixed(3)] : []),
+    "-i", inPath,
+    "-map", "0:v:0", "-map", "0:a:0?",
+    "-vf", `scale=-2:min(${PREVIEW_HEIGHT}\\,ih)`,
+    "-sws_flags", "fast_bilinear",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+    "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+    "-threads", String(enc),
+    ...(seg ? ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4"] : []),
+    out,
+  ];
+}
+
+/* Split a clip into a short first segment, then SEGMENT-second pieces. */
+function planSegments(duration) {
+  const out = [];
+  let s = 0;
+  while (s < duration - 0.01) {
+    const len = Math.min(out.length ? SEGMENT : FIRST_SEGMENT, duration - s);
+    out.push([s, len]);
+    s += len;
+  }
+  // fold a sliver of a last segment into the one before it
+  if (out.length > 1 && out[out.length - 1][1] < 1) {
+    const [, l] = out.pop();
+    out[out.length - 1][1] += l;
+  }
+  return out;
+}
+
+const hasBytes = (u8, str) => {
+  const b = new TextEncoder().encode(str);
+  outer: for (let i = 0; i + b.length <= u8.length; i++) {
+    for (let k = 0; k < b.length; k++) if (u8[i + k] !== b[k]) continue outer;
+    return true;
+  }
+  return false;
+};
+
 async function transcode(clip) {
   await initEngine();
   currentJob = clip;
   clip.status = "working";
-  clip.pct = 0;
+  clip.pct = clip.pct || 0;
   lastSpeed = "";
   lastFrame = 0;
   jobStart = performance.now();
@@ -488,39 +688,58 @@ async function transcode(clip) {
   renderClips();
   if (clip === activeClip) selectClip(clip);
 
+  // Stream in segments when we know the duration and the browser has MSE.
+  const stream = clip.duration > 0 && "MediaSource" in window &&
+    MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01F,mp4a.40.2"');
+  if (stream && !clip.segs) {
+    clip.segs = planSegments(clip.duration);
+    clip.segData = [];
+    clip.nextSeg = 0;
+  }
+
   const inPath = "/input/" + clip.file.name;
   try { await ffmpeg.createDir("/input"); } catch {}
   await ffmpeg.mount("WORKERFS", { files: [clip.file] }, "/input");
   try {
-    const dec = clip.safeMode ? 1 : Math.min(4, cores); // frame-threaded HEVC decode
-    const enc = clip.safeMode ? 1 : 2;                  // x264 (never the bottleneck here)
-    const ret = await ffmpeg.exec([
-      "-filter_threads", "1",
-      "-thread_type", "frame",
-      "-threads", String(dec),
-      "-i", inPath,
-      "-map", "0:v:0", "-map", "0:a:0?",
-      "-vf", `scale=-2:min(${PREVIEW_HEIGHT}\\,ih)`,
-      "-sws_flags", "fast_bilinear",
-      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-      "-pix_fmt", "yuv420p",
-      "-c:a", "aac", "-b:a", "160k", "-ac", "2",
-      "-threads", String(enc),
-      "out.mp4",
-    ]);
-    if (ret !== 0) throw new Error("decode failed");
-    const data = await ffmpeg.readFile("out.mp4");
-    if (!data || !data.length) throw new Error("empty output");
-    clip.blob = new Blob([data.buffer], { type: "video/mp4" });
-    clip.playUrl = URL.createObjectURL(clip.blob);
-    clip.status = "ready";
+    if (clip.segs) {
+      while (clip.nextSeg < clip.segs.length) {
+        const seg = clip.segs[clip.nextSeg];
+        lastFrame = 0;
+        lastAdvance = performance.now();
+        const ret = await ffmpeg.exec(encodeArgs(clip, inPath, "seg.mp4", seg));
+        if (ret !== 0) throw new Error("decode failed");
+        const data = await ffmpeg.readFile("seg.mp4");
+        try { await ffmpeg.deleteFile("seg.mp4"); } catch {}
+        if (!data || !data.length) throw new Error("empty output");
+        if (clip.segData.length === 0) clip.hasAudio = hasBytes(data.subarray(0, 4096), "mp4a");
+        clip.segData.push(data);
+        clip.nextSeg++;
+        clip.pct = Math.min(99, Math.round(((seg[0] + seg[1]) / clip.duration) * 100));
+        renderClips();
+        if (clip === activeClip) {
+          if (clip.segData.length === 1 && attachedClip !== clip) selectClip(clip); // first picture
+          else pumpAppend(clip);
+        }
+      }
+      clip.pct = 100;
+      clip.status = "ready";
+      if (clip === activeClip) pumpAppend(clip);
+    } else {
+      const ret = await ffmpeg.exec(encodeArgs(clip, inPath, "out.mp4", null));
+      if (ret !== 0) throw new Error("decode failed");
+      const data = await ffmpeg.readFile("out.mp4");
+      if (!data || !data.length) throw new Error("empty output");
+      clip.blob = new Blob([data.buffer], { type: "video/mp4" });
+      clip.playUrl = URL.createObjectURL(clip.blob);
+      clip.status = "ready";
+    }
   } catch (e) {
     if (clip.stalled && !clip.safeMode) {
-      // Multithreaded decode deadlocked. Retry this clip once, single-threaded.
+      // Multithreaded decode deadlocked. Retry this clip once, single-threaded
+      // (streamed clips carry on from the segment that stalled).
       clip.stalled = false;
       clip.safeMode = true;
       clip.status = "queued";
-      clip.pct = 0;
       notify("Multithreaded decode stalled on this machine — retrying in safe mode (slower, but reliable).", 8000);
     } else if (clip.status !== "cancelled") {
       clip.status = "failed";
@@ -530,7 +749,7 @@ async function transcode(clip) {
       clip.error = clip.stalled
         ? "Decoding stalled even in safe mode. This machine/browser can't get through this file — a Premiere-exported H.264 proxy will play instantly here instead."
         : (memoryHit || big)
-        ? "Too large for the browser's memory ceiling — very long / multi-GB clips can exceed it. Try a shorter section, or set PREVIEW_HEIGHT to 720 in app.js. Other clips are unaffected."
+        ? "Too large for the browser's memory ceiling — very long / multi-GB clips can exceed it. Try a shorter section. Other clips are unaffected."
         : "Couldn't decode this file. It may use a codec the engine doesn't include.";
     }
   } finally {
@@ -548,7 +767,31 @@ async function transcode(clip) {
     currentJob = null;
   }
   renderClips();
-  if (clip === activeClip) selectClip(clip);
+  if (clip === activeClip) {
+    if (attachedClip === clip && clip.status === "ready") {
+      els.dlBtn.style.display = "";   // already playing — don't restart it
+    } else selectClip(clip);
+  }
+}
+
+/* Save proxy for a streamed clip: join its segments (stream copy, fast). */
+async function buildProxy(c) {
+  if (currentJob) { notify("Wait for the clips still preparing to finish, then save the proxy.", 6000); return null; }
+  await initEngine();
+  const names = [];
+  try {
+    for (let i = 0; i < c.segData.length; i++) {
+      names.push(`p${i}.mp4`);
+      await ffmpeg.writeFile(names[i], c.segData[i].slice()); // copy: writeFile transfers its buffer
+    }
+    await ffmpeg.writeFile("list.txt", names.map((n) => `file '${n}'`).join("\n"));
+    const ret = await ffmpeg.exec(["-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "-movflags", "+faststart", "proxy.mp4"]);
+    if (ret !== 0) throw new Error("join failed");
+    const data = await ffmpeg.readFile("proxy.mp4");
+    return new Blob([data.buffer], { type: "video/mp4" });
+  } finally {
+    for (const n of [...names, "list.txt", "proxy.mp4"]) { try { await ffmpeg.deleteFile(n); } catch {} }
+  }
 }
 
 let pumping = false;
@@ -578,6 +821,41 @@ els.cancelBtn.addEventListener("click", async () => {
 });
 
 /* ── adding files ────────────────────────────────────── */
+async function classify(clip) {
+  let info = null;
+  try { info = await demux(clip.file); } catch { /* not MP4/MOV, or unreadable index */ }
+  clip.info = info;
+  clip.duration = info ? info.duration : 0;
+  const v = info && info.video;
+
+  // Fast path first for camera HEVC (4:2:2 / LPCM won't play in <video> anyway).
+  const hwFirst = v && !v.unsupported && glOK && !HW_OFF &&
+    (HW_ALL || (v.family === "hevc" && (v.profile === 4 || !info.audio || info.audio.family === "pcm")));
+  const tryHw = async () => {
+    const cfg = await decoderConfig(info, { hardware: !HW_ALL });
+    if (!cfg) return false;
+    clip.hwConfig = cfg;
+    clip.status = "hw";
+    return true;
+  };
+  if (hwFirst && (await tryHw())) return;
+
+  // HEVC Rext (4:2:2) never plays natively without the hardware path: skip the 6 s probe.
+  const hopeless = v && v.family === "hevc" && v.profile === 4;
+  const nativeUrl = hopeless ? null : await probeNative(clip.file);
+  if (nativeUrl) {
+    clip.playUrl = nativeUrl;
+    clip.status = "native";
+    return;
+  }
+  if (!hwFirst && v && !v.unsupported && glOK && !HW_OFF && (await tryHw())) return;
+  if (isolated) clip.status = "queued";
+  else {
+    clip.status = "failed";
+    clip.error = "This file needs the decoder, which needs one page reload to enable. Reload and drop it again.";
+  }
+}
+
 async function addFiles(fileList) {
   const files = [...fileList].filter((f) => f.size > 0);
   if (!files.length) return;
@@ -591,20 +869,11 @@ async function addFiles(fileList) {
   if (!activeClip) selectClip(fresh[0]);
 
   for (const clip of fresh) {
-    const nativeUrl = await probeNative(clip.file);
-    if (nativeUrl) {
-      clip.playUrl = nativeUrl;
-      clip.status = "native";
-    } else if (isolated) {
-      clip.status = "queued";
-    } else {
-      clip.status = "failed";
-      clip.error = "This file needs the decoder, which needs one page reload to enable. Reload and drop it again.";
-    }
+    await classify(clip);
     renderClips();
     if (clip === activeClip) selectClip(clip);
+    if (clip.status === "queued") pump();   // start preparing now, not after every file is checked
   }
-  pump();
 }
 
 els.addBtn.addEventListener("click", () => els.fileInput.click());
@@ -631,7 +900,7 @@ window.addEventListener("drop", (e) => {
 });
 
 /* ── transport ───────────────────────────────────────── */
-const player = () => (glOK ? video : els.fallbackVideo);
+const player = () => hwPlayer || (glOK ? video : els.fallbackVideo);
 
 els.playBtn.addEventListener("click", () => {
   const v = player();
@@ -657,12 +926,23 @@ video.addEventListener("timeupdate", tick);
 video.addEventListener("loadedmetadata", tick);
 els.fallbackVideo.addEventListener("timeupdate", tick);
 
-els.dlBtn.addEventListener("click", () => {
-  if (!activeClip?.blob) return;
+els.dlBtn.addEventListener("click", async () => {
+  const c = activeClip;
+  if (!c) return;
+  let blob = c.blob;
+  if (!blob && c.segData && c.status === "ready") {
+    const label = els.dlBtn.textContent;
+    els.dlBtn.textContent = "Saving…";
+    try { blob = c.blob = await buildProxy(c); }
+    catch { notify("Couldn't build the proxy file.", 6000); }
+    finally { els.dlBtn.textContent = label; }
+  }
+  if (!blob) return;
   const a = document.createElement("a");
-  a.href = activeClip.playUrl;
-  a.download = activeClip.file.name.replace(/\.[^.]+$/, "") + "_proxy.mp4";
+  a.href = URL.createObjectURL(blob);
+  a.download = c.file.name.replace(/\.[^.]+$/, "") + "_proxy.mp4";
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 });
 
 window.addEventListener("keydown", (e) => {
@@ -684,9 +964,34 @@ applyDesqueeze();
 renderClips();
 loadDefaultLut();
 
+// Warm the fallback decoder in the background so the first slow-path clip
+// doesn't also wait for the 32 MB download.
+if (isolated) setTimeout(() => { initEngine().catch(() => {}); }, 1500);
+
 // Safari restores the whole page (last canvas frame and all) from its
 // back-forward cache on reload — force a clean load so no ghost frame lingers.
 window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
-// Stamp WebGL state next to the build number so it's obvious per-machine.
+// Stamp WebGL / fast-path state next to the build number so it's obvious per-machine.
 els.buildTag.textContent = els.buildTag.textContent.trim() + (glOK ? "  ·  GL ✓" : "  ·  GL ✗");
+hevcHardwareCheck().then((ok) => {
+  els.buildTag.textContent += ok ? "  ·  HW ✓" : "  ·  HW ✗";
+  els.buildTag.title = ok
+    ? "This computer can decode Canon HEVC 4:2:2 in hardware: camera clips play instantly."
+    : "No hardware decoder for Canon HEVC 4:2:2 here: camera clips are prepared by the slower in-browser decoder.";
+});
+
+/* Ask WebCodecs whether a typical Canon R5 clip (HEVC Rext 4:2:2 10-bit 4K) can be hardware-decoded. */
+async function hevcHardwareCheck() {
+  if (!("VideoDecoder" in window) || HW_OFF) return false;
+  try {
+    const r = await VideoDecoder.isConfigSupported({
+      codec: "hvc1.4.10.L153.90", codedWidth: 3840, codedHeight: 2160,
+      hardwareAcceleration: "prefer-hardware",
+    });
+    return !!r.supported;
+  } catch { return false; }
+}
+
+// Read-only handle for troubleshooting from the browser console.
+window.__jupreview = { get player() { return player(); }, get clips() { return clips; } };
