@@ -50,6 +50,9 @@ const FULL_RATE = new URLSearchParams(location.search).has("full");
 // ?newcore tries the slim custom decoder build (FFmpeg 8 with browser SIMD,
 // R5 / FX formats only) before it becomes the default.
 const NEW_CORE = new URLSearchParams(location.search).has("newcore");
+// ?cpu skips the browser's own player and the GPU path, so a laptop that can
+// decode the footage itself behaves like one that can't (for testing).
+const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
 const CORE_DIR = NEW_CORE ? "vendor/core-next/" : "vendor/core/";         // seconds per segment after that
 // Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
 // WebCodecs can handle (used for testing on machines without HEVC hardware).
@@ -928,6 +931,8 @@ async function classify(clip) {
   clip.duration = info ? info.duration : 0;
   const v = info && info.video;
 
+  if (CPU_ONLY && isolated) { clip.status = "queued"; return; }
+
   // ?fast: try the WebCodecs fast path before the browser's own player.
   const hwFirst = v && !v.unsupported && glOK && !HW_OFF && FAST_FIRST &&
     (HW_ALL || (v.family === "hevc" && (v.profile === 4 || !info.audio || info.audio.family === "pcm")));
@@ -1129,6 +1134,7 @@ if (params.has("diag")) {
       "gpu:      " + renderer,
       "threads:  " + cores + (isolated ? " (isolated)" : " (not isolated)"),
       "engine:   " + (NEW_CORE ? "custom build (core-next)" : "stock ffmpeg.wasm 0.12"),
+      ...(CPU_ONLY ? ["mode:     CPU only (?cpu)"] : []),
     ];
     if (c) {
       const v = c.info && c.info.video;

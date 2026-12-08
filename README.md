@@ -118,6 +118,8 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 - Troubleshooting switches: `?diag` shows a live panel (decoded fps, upload
   time, frame format, whether the browser can play the file itself);
   `?fast` tries the WebCodecs fast path before the browser's own player.
+  `?cpu` forces the CPU decoder even where the browser or GPU could play the
+  file, to test the slow path on a capable laptop.
   `?newcore` uses the slim custom decoder build in `vendor/core-next` (see
   `tools/core-build/README.md`).
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
