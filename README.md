@@ -106,6 +106,9 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 
 - `PREVIEW_HEIGHT` in `app.js` — `720` by default (fallback path only).
 - `FIRST_SEGMENT` / `SEGMENT` in `app.js` — fallback segment lengths.
+- Troubleshooting switches: `?diag` shows a live panel (decoded fps, upload
+  time, frame format, whether the browser can play the file itself);
+  `?native` tries the browser's own player before the fast path.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 

@@ -50,6 +50,7 @@ const SEGMENT = 6;         // seconds per segment after that
 const params = new URLSearchParams(location.search);
 const HW_OFF = params.has("nohw");
 const HW_ALL = params.has("wc");
+const NATIVE_FIRST = params.has("native");  // try the browser's own <video> before the fast path
 
 /* ── notices ─────────────────────────────────────────── */
 let noticeTimer = null;
@@ -221,9 +222,17 @@ function draw() {
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, videoTex);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  const t0 = performance.now();
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, src);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const ms = performance.now() - t0;
+  drawStats.n++;
+  drawStats.ms = drawStats.ms * 0.9 + ms * 0.1;
+  drawStats.max = Math.max(drawStats.max, ms);
+  drawStats.times.push(t0);
+  if (drawStats.times.length > 60) drawStats.times.shift();
 }
+const drawStats = { n: 0, ms: 0, max: 0, times: [] };
 
 /* ── LUT state ───────────────────────────────────────── */
 let lutMode = 0;          // what the 709 button applies: 1 built-in, 2 cube
@@ -901,7 +910,7 @@ async function classify(clip) {
   const v = info && info.video;
 
   // Fast path first for camera HEVC (4:2:2 / LPCM won't play in <video> anyway).
-  const hwFirst = v && !v.unsupported && glOK && !HW_OFF &&
+  const hwFirst = v && !v.unsupported && glOK && !HW_OFF && !NATIVE_FIRST &&
     (HW_ALL || (v.family === "hevc" && (v.profile === 4 || !info.audio || info.audio.family === "pcm")));
   const tryHw = async () => {
     const cfg = await decoderConfig(info, { hardware: !HW_ALL });
@@ -913,7 +922,7 @@ async function classify(clip) {
   if (hwFirst && (await tryHw())) return;
 
   // HEVC Rext (4:2:2) never plays natively without the hardware path: skip the 6 s probe.
-  const hopeless = v && v.family === "hevc" && v.profile === 4;
+  const hopeless = !NATIVE_FIRST && v && v.family === "hevc" && v.profile === 4;
   const nativeUrl = hopeless ? null : await probeNative(clip.file);
   if (nativeUrl) {
     clip.playUrl = nativeUrl;
@@ -1074,6 +1083,60 @@ async function hevcHardwareCheck() {
     });
     return !!r.supported;
   } catch { return false; }
+}
+
+/* ── ?diag: live numbers for troubleshooting slow playback on a given machine ── */
+if (params.has("diag")) {
+  const box = document.createElement("div");
+  box.id = "diag";
+  document.body.appendChild(box);
+  const fps = (times) => {
+    const recent = times.filter((t) => performance.now() - t < 2000);
+    return recent.length > 1 ? ((recent.length - 1) / ((recent[recent.length - 1] - recent[0]) / 1000)).toFixed(1) : "0";
+  };
+  let renderer = "";
+  try {
+    const ext = glOK && gl.getExtension("WEBGL_debug_renderer_info");
+    renderer = glOK ? String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER)) : "no WebGL2";
+  } catch {}
+  const nativeResult = new Map();
+  setInterval(() => {
+    const c = activeClip;
+    const lines = [
+      "JuPreview diag (select text to copy)",
+      "browser:  " + (navigator.userAgent.match(/(Edg|Chrome)\/[\d.]+/g) || [navigator.userAgent]).join(" "),
+      "gpu:      " + renderer,
+      "threads:  " + cores + (isolated ? " (isolated)" : " (not isolated)"),
+    ];
+    if (c) {
+      const v = c.info && c.info.video;
+      lines.push("clip:     " + c.file.name + " · " + c.status);
+      if (v) lines.push("codec:    " + v.codec + " · " + v.width + "x" + v.height + (v.chroma ? " · " + v.chroma + " " + v.bitDepth + "-bit" : ""));
+      if (c.hwConfig) lines.push("decoder:  " + c.hwConfig.hardwareAcceleration);
+      if (!nativeResult.has(c)) {
+        nativeResult.set(c, "testing…");
+        probeNative(c.file).then((u) => { nativeResult.set(c, u ? "yes" : "no"); if (u) URL.revokeObjectURL(u); });
+      }
+      lines.push("<video> can play it: " + nativeResult.get(c));
+    }
+    if (hwPlayer) {
+      const st = hwPlayer.stats;
+      lines.push(
+        "fast path:",
+        "  decoded fps:   " + fps(st.outTimes) + "   (needs " + (1e6 / hwPlayer.frameDur).toFixed(0) + ")",
+        "  fed / out:     " + st.fed + " / " + st.out + "   decoder queue " + (hwPlayer.decoder ? hwPlayer.decoder.decodeQueueSize : "-"),
+        "  held frames:   " + hwPlayer.queue.length,
+        "  frame format:  " + st.format + " " + st.coded,
+        "  clock:         " + hwPlayer.currentTime.toFixed(2) + "s · " + (hwPlayer.paused ? "paused" : "playing") + (hwPlayer.useAudioClock ? " · audio clock" : ""),
+      );
+    }
+    lines.push(
+      "drawing:",
+      "  drawn fps:     " + fps(drawStats.times),
+      "  upload ms:     " + drawStats.ms.toFixed(1) + " avg · " + drawStats.max.toFixed(0) + " max",
+    );
+    box.textContent = lines.join("\n");
+  }, 500);
 }
 
 // Read-only handle for troubleshooting from the browser console.
