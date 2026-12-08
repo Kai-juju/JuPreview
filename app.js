@@ -451,6 +451,7 @@ function paintTags() {
     c.status === "hw" ? "GPU · real time" :
     c.status === "native" ? "Browser" :
     c.status === "ready" ? "CPU · ready" :
+    c.status === "working" && c.autoplay && c.wait > 0 ? (isFinite(c.wait) ? `Buffering · plays in ~${Math.ceil(c.wait)}s` : "Buffering") :
     c.status === "working" ? `CPU · ${c.pct}%` + (c.speed ? ` · ${c.speed.toFixed(1)}×` : "") :
     c.status === "failed" ? "Problem" : "Checking";
 }
@@ -571,8 +572,40 @@ function startPlayback(c, fresh = true) {
     target.src = c.playUrl;
     target.load();
   }
-  if (fresh) target.play().catch(() => {});
+  if (fresh) {
+    // A clip still being prepared waits until it can play to the end
+    // without stopping, instead of starting and stalling.
+    if (c.segData && c.status !== "ready") { c.autoplay = true; maybeAutoplay(c); }
+    else target.play().catch(() => {});
+  }
   if (glOK && rafId === null) draw();
+}
+
+/* Seconds of the clip already prepared (streamed clips). */
+function preparedTo(c) {
+  if (!c.segs || !c.segData) return 0;
+  const k = c.segData.length;
+  return k ? c.segs[k - 1][0] + c.segs[k - 1][1] : 0;
+}
+/* How long until playback could run to the end without stalling. */
+function bufferWait(c, v) {
+  if (c.status === "ready") return 0;
+  const end = preparedTo(c), cur = v.currentTime || 0;
+  if (!c.speed) return Infinity;
+  const decodeLeft = (c.duration - end) / Math.max(c.speed, 0.05);
+  const playLeft = c.duration - cur;
+  return Math.max(end - cur >= 1.5 ? 0 : 1.5, decodeLeft + 1 - playLeft);
+}
+function maybeAutoplay(c) {
+  if (!c.autoplay || c !== activeClip || attachedClip !== c) return;
+  const v = glOK ? video : els.fallbackVideo;
+  c.wait = bufferWait(c, v);
+  if (c.wait <= 0) {
+    c.autoplay = false;
+    c.wait = 0;
+    v.play().catch(() => {});
+  }
+  paintTags();
 }
 function stopPlayback() {
   if (hwPlayer) hwPlayer.pause();
@@ -622,6 +655,7 @@ function pumpAppend(c) {
     return;
   }
   if (c.status === "ready") { try { ms.endOfStream(); } catch {} }
+  maybeAutoplay(c);
 }
 // Segment joins can leave a few-millisecond hole; step over it instead of stalling.
 for (const v of [video, els.fallbackVideo]) {
@@ -629,6 +663,14 @@ for (const v of [video, els.fallbackVideo]) {
     const b = v.buffered;
     for (let i = 0; i < b.length; i++) {
       if (b.start(i) > v.currentTime && b.start(i) - v.currentTime < 0.5) { v.currentTime = b.start(i) + 0.001; return; }
+    }
+    // Ran out of prepared footage: pause and resume once it can play through.
+    const c = attachedClip;
+    if (c && c.status === "working" && v.currentTime < c.duration - 0.2) {
+      c.stalls = (c.stalls || 0) + 1;
+      v.pause();
+      c.autoplay = true;
+      maybeAutoplay(c);
     }
   });
 }
@@ -655,14 +697,18 @@ function probeNative(file) {
   });
 }
 
-/* ── ffmpeg engine ───────────────────────────────────── */
-let ffmpeg = null;
-let engineReady = null;
+/* ── ffmpeg engines ──────────────────────────────────
+ * One or more ffmpeg.wasm instances. With several, consecutive segments of a
+ * clip are prepared side by side: HEVC frame threading stops scaling well
+ * past a handful of threads, independent segments don't have that limit. */
+const ENGINES = Math.max(1, Math.min(4,
+  +params.get("engines") || 1));
+const readStats = { n: 0, bytes: 0, ms: 0, max: 0 };   // CPU-path file reads, for ?diag
+let engines = [];          // { ff, ready, seg, segT, lastAdvance }
+let enginesReady = null;
 let currentJob = null;
 let logTail = [];
 let lastSpeed = "";
-let lastFrame = 0;
-let lastAdvance = 0;
 let jobStart = 0;
 
 function paintPrep() {
@@ -674,66 +720,84 @@ function paintPrep() {
   const bits = [];
   if (j.safeMode) bits.push("safe mode");
   bits.push(`${secs}s elapsed`);
-  if (lastSpeed) bits.push(`${lastSpeed} realtime`);
+  if (j.speed) bits.push(`${j.speed.toFixed(2)}× realtime`);
+  else if (lastSpeed) bits.push(`${lastSpeed} realtime`);
   els.prepSpeed.textContent = bits.join(" · ");
 }
 let prepTimer = null;
 
 function abs(p) { return new URL(p, window.location.href).href; }
 
-function initEngine() {
-  if (engineReady) return engineReady;
-  if (!isolated) return Promise.reject(new Error("not isolated"));
-  setEnv(`loading decoder (${NEW_CORE ? 7 : 32} MB, first time only)…`);
-  ffmpeg = new FFmpeg();
-  ffmpeg.on("log", ({ message }) => {
+/* Streamed jobs: % = finished segments + the parts in flight. */
+function streamPct(j) {
+  let done = 0;
+  for (let i = 0; i < j.segs.length; i++) if (j.segDone[i] || i < j.segData.length) done += j.segs[i][1];
+  for (const e of engines) if (e.job === j && e.seg) done += Math.min(e.segT, e.seg[1]);
+  return Math.max(0, Math.min(99, Math.round((done / j.duration) * 100)));
+}
+
+function makeEngine() {
+  const e = { ff: new FFmpeg(), seg: null, segT: 0, lastAdvance: performance.now(), job: null };
+  e.ff.on("log", ({ message }) => {
+    const rd = /^\[jp-read\] (\d+) (\d+)/.exec(message);
+    if (rd) { readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); return; }
     logTail.push(message);
     if (logTail.length > 40) logTail.shift();
     const sp = message.match(/speed=\s*([\d.]+)x/);
     if (sp) lastSpeed = sp[1] + "×";
-    const fr = message.match(/frame=\s*(\d+)/);
-    if (fr) {
-      const n = +fr[1];
-      if (n > lastFrame) { lastFrame = n; lastAdvance = performance.now(); }
-    }
+    if (/frame=\s*\d+/.test(message)) e.lastAdvance = performance.now();
     const tm = message.match(/time=\s*(\d+):(\d+):([\d.]+)/);
-    const j = currentJob;
-    if (tm && j && j.segs) {
-      const t = +tm[1] * 3600 + +tm[2] * 60 + +tm[3];
-      const seg = j.segs[j.nextSeg];
-      if (seg) {
-        j.pct = Math.max(0, Math.min(99, Math.round(((seg[0] + Math.min(t, seg[1])) / j.duration) * 100)));
-        renderClips();
-      }
+    const j = e.job;
+    if (tm && j && j.segs && e.seg) {
+      e.segT = +tm[1] * 3600 + +tm[2] * 60 + +tm[3];
+      j.pct = streamPct(j);
+      renderClips();
     }
     if (j && j === activeClip) paintPrep();
   });
-  ffmpeg.on("progress", ({ progress }) => {
-    if (!currentJob || currentJob.segs) return;   // streamed jobs track % from the log
-    const pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
-    currentJob.pct = pct;
-    if (currentJob === activeClip) paintPrep();
+  e.ff.on("progress", ({ progress }) => {
+    const j = e.job;
+    if (!j || j.segs) return;   // streamed jobs track % from the log
+    j.pct = Math.max(0, Math.min(100, Math.round((progress || 0) * 100)));
+    if (j === activeClip) paintPrep();
     renderClips();
   });
-  engineReady = ffmpeg
-    .load({
-      coreURL: abs(CORE_DIR + "ffmpeg-core.js"),
-      wasmURL: abs(CORE_DIR + "ffmpeg-core.wasm"),
-      workerURL: abs(CORE_DIR + "ffmpeg-core.worker.js"),
-    })
+  e.ready = e.ff.load({
+    coreURL: abs(CORE_DIR + "ffmpeg-core.js"),
+    wasmURL: abs(CORE_DIR + "ffmpeg-core.wasm"),
+    workerURL: abs(CORE_DIR + "ffmpeg-core.worker.js"),
+  });
+  return e;
+}
+
+function initEngines(n = ENGINES) {
+  if (!isolated) return Promise.reject(new Error("not isolated"));
+  if (enginesReady && engines.length >= n) return enginesReady;
+  if (!engines.length) setEnv(`loading decoder (${NEW_CORE ? 7 : 32} MB, first time only)…`);
+  while (engines.length < n) engines.push(makeEngine());
+  enginesReady = Promise.all(engines.map((e) => e.ready))
     .then(() => setEnv(""))
     .catch((e) => {
-      engineReady = null;
+      killEngines();
       setEnv("decoder failed to load");
       throw e;
     });
-  return engineReady;
+  return enginesReady;
+}
+const initEngine = () => initEngines();
+
+function killEngines() {
+  for (const e of engines) { try { e.ff.terminate(); } catch {} }
+  engines = [];
+  enginesReady = null;
 }
 
-function encodeArgs(clip, inPath, out, seg) {
-  // Frame-threaded HEVC decode scales almost linearly with threads (measured
-  // 7.5 / 9.9 / 13.4 fps at 2 / 3 / 4 threads on 4 cores), so use them all.
-  const dec = clip.safeMode ? 1 : Math.min(12, Math.max(4, cores));
+function encodeArgs(clip, inPath, out, seg, n = 1, lite = clip.lite) {
+  // Frame-threaded HEVC decode scales almost linearly up to ~4 threads
+  // (7.5 / 9.9 / 13.4 fps at 2 / 3 / 4 on 4 cores); with several engines the
+  // cores are shared between them.
+  const dec = clip.safeMode ? 1 :
+    n > 1 ? Math.max(2, Math.floor(cores / n)) : Math.min(12, Math.max(4, cores));
   const enc = clip.safeMode ? 1 : 2;                  // x264 (never the bottleneck here)
   return [
     "-filter_threads", "1",
@@ -741,7 +805,7 @@ function encodeArgs(clip, inPath, out, seg) {
     "-threads", String(dec),
     // Lite: decode only I and P frames (~8 fps picture, ~20% less work), used
     // for the first segment and wherever this machine can't keep up otherwise.
-    ...(clip.lite ? ["-skip_frame", "noref"] : []),
+    ...(lite ? ["-skip_frame", "noref"] : []),
     ...(seg ? ["-ss", seg[0].toFixed(3), "-t", seg[1].toFixed(3)] : []),
     "-i", inPath,
     "-map", "0:v:0", "-map", "0:a:0?",
@@ -783,75 +847,111 @@ const hasBytes = (u8, str) => {
 };
 
 async function transcode(clip) {
-  await initEngine();
-  currentJob = clip;
-  clip.status = "working";
-  clip.pct = clip.pct || 0;
-  lastSpeed = "";
-  lastFrame = 0;
-  jobStart = performance.now();
-  lastAdvance = jobStart;
-  logTail = [];
-  clearInterval(prepTimer);
-  prepTimer = setInterval(() => {
-    if (currentJob !== clip) return;
-    if (currentJob === activeClip) paintPrep();
-    // Watchdog: no frame progress for 30s = the engine has deadlocked.
-    if (performance.now() - lastAdvance > 30000) {
-      clip.stalled = true;
-      try { ffmpeg.terminate(); } catch {}
-    }
-  }, 1000);
-  renderClips();
-  if (clip === activeClip) selectClip(clip);
-
   // Stream in segments when we know the duration and the browser has MSE.
   const stream = clip.duration > 0 && "MediaSource" in window &&
     MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01F,mp4a.40.2"');
   if (stream && !clip.segs) {
     clip.segs = planSegments(clip.duration);
     clip.segData = [];
-    clip.nextSeg = 0;
+    clip.segDone = {};
+    clip.segSpeed = {};
   }
+  const n = clip.safeMode || !clip.segs ? 1 : Math.min(ENGINES, clip.segs.length);
+  const tLoad = performance.now();
+  await initEngines(n);
+  clip.engineWait = clip.engineWait ?? (performance.now() - tLoad) / 1000;
+  clip.queuedAt = clip.queuedAt ?? tLoad;
+  const pool = engines.slice(0, n);
+  currentJob = clip;
+  clip.status = "working";
+  clip.pct = clip.pct || 0;
+  clip.abort = false;
+  lastSpeed = "";
+  jobStart = performance.now();
+  logTail = [];
+  for (const e of pool) { e.lastAdvance = jobStart; e.job = clip; e.seg = null; }
+  clearInterval(prepTimer);
+  prepTimer = setInterval(() => {
+    if (currentJob !== clip) return;
+    if (currentJob === activeClip) paintPrep();
+    // Watchdog: an engine with no frame progress for 30s has deadlocked.
+    if (pool.some((e) => e.seg && performance.now() - e.lastAdvance > 30000)) {
+      clip.stalled = true;
+      clip.abort = true;
+      killEngines();
+    }
+  }, 1000);
+  renderClips();
+  if (clip === activeClip) selectClip(clip);
 
   const inPath = "/input/" + clip.file.name;
-  try { await ffmpeg.createDir("/input"); } catch {}
-  await ffmpeg.mount("WORKERFS", { files: [clip.file] }, "/input");
+  for (const e of pool) {
+    try { await e.ff.createDir("/input"); } catch {}
+    await e.ff.mount("WORKERFS", { files: [clip.file] }, "/input");
+  }
   try {
     if (clip.segs) {
-      while (clip.nextSeg < clip.segs.length) {
-        const seg = clip.segs[clip.nextSeg];
-        lastFrame = 0;
-        lastAdvance = performance.now();
-        if (clip.nextSeg === 0 && clip.lite === undefined) clip.lite = !FULL_RATE;
-        const segStart = performance.now();
-        const ret = await ffmpeg.exec(encodeArgs(clip, inPath, "seg.mp4", seg));
-        // Decide the next segment's mode from how fast this one went: stay in
-        // lite unless full frame rate would still run faster than real time.
-        const speed = seg[1] / ((performance.now() - segStart) / 1000);
-        clip.speed = speed;
-        if (!FULL_RATE) clip.lite = clip.lite ? speed / 1.2 < 1.05 : speed < 1.0;
-        if (ret !== 0) throw new Error("decode failed");
-        const data = await ffmpeg.readFile("seg.mp4");
-        try { await ffmpeg.deleteFile("seg.mp4"); } catch {}
-        if (!data || !data.length) throw new Error("empty output");
-        if (clip.segData.length === 0) clip.hasAudio = hasBytes(data.subarray(0, 4096), "mp4a");
-        clip.segData.push(data);
-        clip.nextSeg++;
-        clip.pct = Math.min(99, Math.round(((seg[0] + seg[1]) / clip.duration) * 100));
-        renderClips();
-        if (clip === activeClip) {
-          if (clip.segData.length === 1 && attachedClip !== clip) selectClip(clip); // first picture
-          else pumpAppend(clip);
+      let next = clip.segData.length;
+      const flush = () => {
+        while (clip.segDone[clip.segData.length]) {
+          const k = clip.segData.length, data = clip.segDone[k];
+          delete clip.segDone[k];
+          if (k === 0) {
+            clip.hasAudio = hasBytes(data.subarray(0, 4096), "mp4a");
+            clip.firstPicture = (performance.now() - clip.addedAt) / 1000;
+          }
+          clip.segData.push(data);
+          if (clip === activeClip) {
+            if (clip.segData.length === 1 && attachedClip !== clip) selectClip(clip); // first picture
+            else pumpAppend(clip);
+          }
         }
+      };
+      const work = async (e, slot) => {
+        while (!clip.abort) {
+          while (next < clip.segs.length && clip.segDone[next]) next++;
+          if (next >= clip.segs.length) return;
+          const i = next++;
+          const seg = clip.segs[i];
+          if (i === 0 && clip.lite === undefined) clip.lite = !FULL_RATE;
+          const lite = clip.lite;
+          e.seg = seg; e.segT = 0; e.lastAdvance = performance.now();
+          const t0 = performance.now();
+          const out = `seg${i}.mp4`;
+          const ret = await e.ff.exec(encodeArgs(clip, inPath, out, seg, n, lite));
+          (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sec: (performance.now() - t0) / 1000 });
+          // Combined speed across engines decides the next segments' mode:
+          // stay in lite unless full frame rate would still beat real time.
+          clip.segSpeed[slot] = seg[1] / ((performance.now() - t0) / 1000);
+          clip.speed = Object.values(clip.segSpeed).reduce((a, b) => a + b, 0);
+          if (!FULL_RATE) clip.lite = lite ? clip.speed / 1.2 < 1.05 : clip.speed < 1.0;
+          if (ret !== 0) throw new Error("decode failed");
+          const data = await e.ff.readFile(out);
+          try { await e.ff.deleteFile(out); } catch {}
+          if (!data || !data.length) throw new Error("empty output");
+          e.seg = null;
+          clip.segDone[i] = data;
+          flush();
+          clip.pct = streamPct(clip);
+          renderClips();
+        }
+      };
+      try {
+        await Promise.all(pool.map((e, slot) => work(e, slot)));
+      } catch (err) {
+        clip.abort = true;
+        throw err;
       }
+      if (clip.abort) throw new Error("aborted");
       clip.pct = 100;
       clip.status = "ready";
+      clip.readyAt = (performance.now() - clip.addedAt) / 1000;
       if (clip === activeClip) pumpAppend(clip);
     } else {
-      const ret = await ffmpeg.exec(encodeArgs(clip, inPath, "out.mp4", null));
+      const ff = pool[0].ff;
+      const ret = await ff.exec(encodeArgs(clip, inPath, "out.mp4", null));
       if (ret !== 0) throw new Error("decode failed");
-      const data = await ffmpeg.readFile("out.mp4");
+      const data = await ff.readFile("out.mp4");
       if (!data || !data.length) throw new Error("empty output");
       clip.blob = new Blob([data.buffer], { type: "video/mp4" });
       clip.playUrl = URL.createObjectURL(clip.blob);
@@ -860,7 +960,7 @@ async function transcode(clip) {
   } catch (e) {
     if (clip.stalled && !clip.safeMode) {
       // Multithreaded decode deadlocked. Retry this clip once, single-threaded
-      // (streamed clips carry on from the segment that stalled).
+      // (streamed clips carry on from the segments already prepared).
       clip.stalled = false;
       clip.safeMode = true;
       clip.status = "queued";
@@ -879,14 +979,15 @@ async function transcode(clip) {
   } finally {
     clearInterval(prepTimer);
     if (clip.status === "failed" || clip.status === "cancelled" || clip.status === "queued") {
-      // Failure, cancel, or stall-retry: the wasm instance may be aborted or
-      // already terminated. Tear it down so the next job builds a fresh engine.
-      try { if (ffmpeg) ffmpeg.terminate(); } catch {}
-      ffmpeg = null;
-      engineReady = null;
+      // Failure, cancel, or stall-retry: wasm instances may be aborted or
+      // already terminated. Tear them down so the next job builds fresh ones.
+      killEngines();
     } else {
-      try { await ffmpeg.deleteFile("out.mp4"); } catch {}
-      try { await ffmpeg.unmount("/input"); } catch {}
+      for (const e of pool) {
+        e.job = null; e.seg = null;
+        try { await e.ff.deleteFile("out.mp4"); } catch {}
+        try { await e.ff.unmount("/input"); } catch {}
+      }
     }
     currentJob = null;
   }
@@ -914,8 +1015,9 @@ els.cancelBtn.addEventListener("click", async () => {
   if (!currentJob) return;
   const c = currentJob;
   c.status = "cancelled";
-  try { ffmpeg.terminate(); } catch {}
-  ffmpeg = null; engineReady = null; currentJob = null;
+  c.abort = true;
+  killEngines();
+  currentJob = null;
   c.status = "failed";
   c.error = "Cancelled.";
   renderClips();
@@ -968,7 +1070,7 @@ async function addFiles(fileList) {
   if (!files.length) return;
   const fresh = [];
   for (const f of files) {
-    const clip = { id: nextId++, file: f, status: "probing", pct: 0, playUrl: null, blob: null };
+    const clip = { id: nextId++, file: f, status: "probing", pct: 0, playUrl: null, blob: null, addedAt: performance.now() };
     clips.push(clip);
     fresh.push(clip);
   }
@@ -1010,6 +1112,7 @@ window.addEventListener("drop", (e) => {
 const player = () => hwPlayer || (glOK ? video : els.fallbackVideo);
 
 els.playBtn.addEventListener("click", () => {
+  if (activeClip) activeClip.autoplay = false;   // the person decides now
   const v = player();
   v.paused ? v.play().catch(() => {}) : v.pause();
 });
@@ -1147,6 +1250,21 @@ if (params.has("diag")) {
         probeNative(c.file).then((u) => { nativeResult.set(c, u ? "yes" : "no"); if (u) URL.revokeObjectURL(u); });
       }
       lines.push("<video> can play it: " + nativeResult.get(c));
+    }
+    if (c && c.segs) {
+      const v = glOK ? video : els.fallbackVideo;
+      const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+      const dec = c.safeMode ? 1 : (engines.length > 1 ? Math.max(2, Math.floor(cores / engines.length)) : Math.min(12, Math.max(4, cores)));
+      lines.push(
+        "cpu detail:",
+        "  engines:       " + ENGINES + " × " + dec + " decode threads" + (c.safeMode ? " (safe mode)" : "") + " · cores reported " + (navigator.hardwareConcurrency || "?") + (navigator.deviceMemory ? " · RAM ≥" + navigator.deviceMemory + " GB" : ""),
+        "  engine load:   " + (c.engineWait != null ? c.engineWait.toFixed(1) + "s" : "-") + "   first picture " + (c.firstPicture ? c.firstPicture.toFixed(1) + "s" : "-") + "   all ready " + (c.readyAt ? c.readyAt.toFixed(1) + "s" : "-"),
+        "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
+        "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
+        "  disk reads:    " + readStats.n + (readStats.n ? " × 32 MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
+        "  segments (#, engine, length, mode, time, speed):",
+        ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? "lite" : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
+      );
     }
     if (hwPlayer) {
       const st = hwPlayer.stats;
