@@ -87,11 +87,43 @@ const deleteDir = ({ path }) => {
     ffmpeg.FS.rmdir(path);
     return true;
 };
+/* JuPreview: WORKERFS normally reads the dropped file in whatever small
+ * pieces ffmpeg asks for (32 KB). On managed work laptops every read of a
+ * dropped file costs a near-fixed delay, so that crawled at a few hundred
+ * KB/s. Read 32 MB blocks instead and serve ffmpeg's small reads from memory. */
+const BLOCK = 32 * 1024 * 1024;
+self.__jpReads = 0;
+const blockRead = (fs) => {
+    if (fs.__jpBlocks)
+        return;
+    fs.__jpBlocks = true;
+    const reader = new FileReaderSync();
+    fs.stream_ops.read = (stream, buffer, offset, length, position) => {
+        const node = stream.node, file = node.contents, size = file.size;
+        if (position >= size)
+            return 0;
+        const cache = node.__jpCache || (node.__jpCache = []);
+        let b = cache.find((x) => position >= x.start && position < x.end);
+        if (!b) {
+            const start = position, end = Math.min(size, start + Math.max(BLOCK, length));
+            b = { start, end, data: new Uint8Array(reader.readAsArrayBuffer(file.slice(start, end))) };
+            self.__jpReads++;
+            cache.push(b);
+            if (cache.length > 2)
+                cache.shift();   // keep two: e.g. the index at one end, the media at the other
+        }
+        const n = Math.min(length, b.end - position);
+        buffer.set(b.data.subarray(position - b.start, position - b.start + n), offset);
+        return n;
+    };
+};
 const mount = ({ fsType, options, mountPoint }) => {
     const str = fsType;
     const fs = ffmpeg.FS.filesystems[str];
     if (!fs)
         return false;
+    if (str === "WORKERFS")
+        blockRead(fs);
     ffmpeg.FS.mount(fs, options, mountPoint);
     return true;
 };
