@@ -16,7 +16,7 @@
  */
 
 import { FFmpeg } from "./vendor/ffmpeg/index.js";
-import { demux } from "./mp4demux.js";
+import { demux, demuxReads } from "./mp4demux.js";
 import { HwPlayer, decoderConfig } from "./hwplayer.js";
 
 /* ── DOM ─────────────────────────────────────────────── */
@@ -53,6 +53,28 @@ const NEW_CORE = new URLSearchParams(location.search).has("newcore");
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
+const READ_TEST = new URLSearchParams(location.search).has("readtest");
+/* ?readtest: time reads of a dropped file at several sizes, to tell a fixed
+ * per-read cost (antivirus/DLP hooks) from plain disk throughput. */
+async function readTest(file) {
+  const out = [];
+  const time = async (label, start, len, parts = 1) => {
+    const t0 = performance.now();
+    const step = Math.floor(len / parts);
+    await Promise.all(Array.from({ length: parts }, (_, i) => file.slice(start + i * step, start + (i + 1) * step).arrayBuffer()));
+    const ms = performance.now() - t0;
+    out.push(label.padEnd(12) + (ms / 1000).toFixed(2) + "s · " + (len / 1e6 / (ms / 1000)).toFixed(0) + " MB/s");
+  };
+  const MB = 1024 * 1024, size = file.size;
+  let p = Math.min(size / 4, 64 * MB);   // past what the decoder has touched yet
+  const tests = [["64 KB", 64 * 1024, 1], ["1 MB", MB, 1], ["8 MB", 8 * MB, 1], ["32 MB", 32 * MB, 1], ["64 MB", 64 * MB, 1], ["4 × 8 MB", 32 * MB, 4], ["4 × 16 MB", 64 * MB, 4]];
+  for (const [label, len, parts] of tests) {
+    if (p + len > size) p = 0;
+    await time(label, p, len, parts);
+    p += len;
+  }
+  return out;
+}
 const CORE_DIR = NEW_CORE ? "vendor/core-next/" : "vendor/core/";         // seconds per segment after that
 // Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
 // WebCodecs can handle (used for testing on machines without HEVC hardware).
@@ -676,6 +698,19 @@ for (const v of [video, els.fallbackVideo]) {
 }
 
 /* ── native playability probe ────────────────────────── */
+async function hevcPossible(v) {
+  try {
+    if (window.MediaSource && MediaSource.isTypeSupported(`video/mp4; codecs="${v.codec}"`)) return true;
+    if (!window.VideoDecoder) return true;   // can't tell: probe
+    const base = { codec: v.codec, codedWidth: v.width, codedHeight: v.height, description: v.description };
+    for (const hardwareAcceleration of ["no-preference", "prefer-hardware"]) {
+      const r = await VideoDecoder.isConfigSupported({ ...base, hardwareAcceleration });
+      if (r.supported) return true;
+    }
+    return false;
+  } catch { return true; }
+}
+
 function probeNative(file) {
   return new Promise((resolve) => {
     const v = document.createElement("video");
@@ -703,7 +738,7 @@ function probeNative(file) {
  * past a handful of threads, independent segments don't have that limit. */
 const ENGINES = Math.max(1, Math.min(4,
   +params.get("engines") || 1));
-const readStats = { n: 0, bytes: 0, ms: 0, max: 0 };   // CPU-path file reads, for ?diag
+const readStats = { n: 0, bytes: 0, ms: 0, max: 0, wait: 0 };   // CPU-path file reads, for ?diag
 let engines = [];          // { ff, ready, seg, segT, lastAdvance }
 let enginesReady = null;
 let currentJob = null;
@@ -739,8 +774,9 @@ function streamPct(j) {
 function makeEngine() {
   const e = { ff: new FFmpeg(), seg: null, segT: 0, lastAdvance: performance.now(), job: null };
   e.ff.on("log", ({ message }) => {
-    const rd = /^\[jp-read\] (\d+) (\d+)/.exec(message);
-    if (rd) { readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); return; }
+    const rd = /^\[jp-read\] (\d+) (\d+)(?: (\d+))?/.exec(message);
+    if (message.startsWith("[jp-note]")) console.warn(message);
+    if (rd) { readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); readStats.wait += +(rd[3] ?? rd[2]); return; }
     logTail.push(message);
     if (logTail.length > 40) logTail.shift();
     const sp = message.match(/speed=\s*([\d.]+)x/);
@@ -1028,7 +1064,9 @@ els.cancelBtn.addEventListener("click", async () => {
 /* ── adding files ────────────────────────────────────── */
 async function classify(clip) {
   let info = null;
+  const t0 = performance.now();
   try { info = await demux(clip.file); } catch { /* not MP4/MOV, or unreadable index */ }
+  clip.probeTime = (performance.now() - t0) / 1000;
   clip.info = info;
   clip.duration = info ? info.duration : 0;
   const v = info && info.video;
@@ -1051,7 +1089,13 @@ async function classify(clip) {
   // The browser's own player first: where it can decode the clip (Chrome on
   // Intel Gen11+ handles Canon HEVC 4:2:2), its media pipeline reads and
   // paces the file far better than anything a page can do.
-  const nativeUrl = await probeNative(clip.file);
+  // Chrome and Edge only play HEVC through the machine's own decoder. If the
+  // browser already says it has none, skip the probe: on slow-read laptops
+  // it can cost several seconds before preparation even starts.
+  const t1 = performance.now();
+  const noHevc = v && v.family === "hevc" && !(await hevcPossible(v));
+  const nativeUrl = noHevc ? null : await probeNative(clip.file);
+  clip.nativeCheck = (noHevc ? "skipped (browser has no HEVC decoder)" : nativeUrl ? "plays" : "can't play") + " · " + ((performance.now() - t1) / 1000).toFixed(1) + "s";
   if (nativeUrl) {
     clip.playUrl = nativeUrl;
     clip.status = "native";
@@ -1245,11 +1289,18 @@ if (params.has("diag")) {
       if (c.speed) lines.push("cpu path: " + c.speed.toFixed(2) + "x real time · " + (c.lite ? "lite (I+P frames)" : "full frame rate") + " · " + Math.min(12, Math.max(4, cores)) + " decode threads");
       if (v) lines.push("codec:    " + v.codec + " · " + v.width + "x" + v.height + (v.chroma ? " · " + v.chroma + " " + v.bitDepth + "-bit" : ""));
       if (c.hwConfig) lines.push("decoder:  " + c.hwConfig.hardwareAcceleration);
-      if (!nativeResult.has(c)) {
+      if (!nativeResult.has(c) && c.status !== "working") {   // don't compete with the decoder for the disk
         nativeResult.set(c, "testing…");
         probeNative(c.file).then((u) => { nativeResult.set(c, u ? "yes" : "no"); if (u) URL.revokeObjectURL(u); });
       }
-      lines.push("<video> can play it: " + nativeResult.get(c));
+      lines.push("<video> can play it: " + (nativeResult.get(c) || "test after prep"));
+      if (c.nativeCheck) lines.push("native:   " + c.nativeCheck);
+      if (c.probeTime != null) lines.push("open:     index read in " + c.probeTime.toFixed(1) + "s (" + demuxReads.n + " reads so far, " + (demuxReads.ms / Math.max(1, demuxReads.n) / 1000).toFixed(1) + "s avg)");
+      if (READ_TEST) {
+        if (!c.readTest && c.status === "working") c.readTest0 = ["waits until prep finishes"];
+        if (!c.readTest && c.status !== "working") { c.readTest = ["running…"]; readTest(c.file).then((r) => { c.readTest = r; }); }
+        lines.push("read test (size: time, speed):", ...(c.readTest || c.readTest0 || []).map((l) => "  " + l));
+      }
     }
     if (c && c.segs) {
       const v = glOK ? video : els.fallbackVideo;
@@ -1262,6 +1313,7 @@ if (params.has("diag")) {
         "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
         "  disk reads:    " + readStats.n + (readStats.n ? " × 32 MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
+        "  decoder waited for disk: " + (readStats.wait / 1000).toFixed(1) + "s",
         "  segments (#, engine, length, mode, time, speed):",
         ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? "lite" : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
       );
