@@ -140,6 +140,14 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   files, and any clip the custom build fails on, use the stock build.
   `?oldcore` forces stock, `?newcore` forces custom. The first 32 MB read
   when a clip is opened is handed to the decoder instead of read again.
+- Alpha 1.6: lite mode on the custom build decodes each frame's independent
+  slices in parallel (`-thread_type slice`; R5 frames are 8 slices). Lite is
+  a chain of I and P frames, so frame threads mostly wait; slice threads gave
+  1.8x natively and ~1.4x in the browser on 4 cores, bit-identical output.
+  `?noslice` turns it off. Autoplay also waits until the prepared lead covers
+  the time the next segment takes. Tried and dropped (no gain): mimalloc,
+  hand-written wasm SIMD for 10-bit motion compensation (clang already
+  vectorises the C), LTO.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
