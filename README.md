@@ -154,6 +154,14 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   Checked and not worth changing: output size (360p vs 540p) and scaler
   (neighbor vs fast_bilinear) made no measurable difference; scale + encode
   is ~13% of the time. HEVC has no `lowres` mode in FFmpeg.
+- Alpha 1.6.2: segments are 1 s, then 3 s, then 6 s, so the first picture
+  and playback start sooner (39.5 s R5 clip on a 4-core VM: first picture
+  3.8 s -> 1.2 s, playing 7.0 s -> 3.2 s). `?first=` / `?ramp=` override the
+  first two lengths. Finished CPU previews are saved in the browser's private
+  storage (OPFS, up to 1 GB, least recently used dropped first), keyed by
+  file name, size and modified date; opening the same clip again is instant.
+  `?nocache` turns that off. `?diag` shows when the preview starts playing
+  and whether it came from the cache.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
