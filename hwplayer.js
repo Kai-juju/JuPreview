@@ -9,7 +9,7 @@
  */
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const MAX_QUEUE = 6;        // decoded frames held ahead of the clock
+const MAX_QUEUE = 4;        // decoded frames held ahead of the clock
 const AUDIO_AHEAD = 1.0;    // seconds of audio scheduled ahead
 
 let sharedCtx = null;
@@ -95,6 +95,8 @@ export class HwPlayer extends EventTarget {
     this.useAudioClock = false;
     this.lastTimeupdate = 0;
     this.frameDur = this.v.count ? this.v.duration / this.v.count : 40000;
+    // Counters for the ?diag panel.
+    this.stats = { fed: 0, out: 0, shown: 0, skipped: 0, format: "", coded: "", outTimes: [] };
 
     // Keyframe index (decode order) for seeking.
     this.keys = [];
@@ -173,6 +175,12 @@ export class HwPlayer extends EventTarget {
   /* ── decode ── */
   onFrame(f, gen) {
     if (gen !== this.gen) { f.close(); return; }
+    const st = this.stats;
+    st.out++;
+    st.format = String(f.format);
+    st.coded = `${f.codedWidth}x${f.codedHeight}`;
+    st.outTimes.push(performance.now());
+    if (st.outTimes.length > 60) st.outTimes.shift();
     if (f.timestamp < this.dropBefore) {
       // Pre-roll from the keyframe; keep only the newest as a stand-in.
       if (this.pending) this.pending.close();
@@ -191,6 +199,7 @@ export class HwPlayer extends EventTarget {
       while (gen === this.gen && this.next < v.count) {
         if (this.queue.length >= MAX_QUEUE || this.decoder.decodeQueueSize > 3) { await sleep(5); continue; }
         const i = this.next++;
+        this.stats.fed++;
         const data = await this.file.slice(v.offset[i], v.offset[i] + v.size[i]).arrayBuffer();
         if (gen !== this.gen) return;
         this.decoder.decode(new EncodedVideoChunk({
@@ -225,7 +234,7 @@ export class HwPlayer extends EventTarget {
   frame() {
     const t = this.currentTime * 1e6;
     while (this.queue.length && (this.needFrame || this.queue[0].timestamp <= t + this.frameDur / 2)) {
-      if (this.current) this.current.close();
+      if (this.current) { this.current.close(); this.stats.skipped++; }
       this.current = this.queue.shift();
       this.needFrame = false;
       if (this.paused) break; // paused: show exactly the seek target
