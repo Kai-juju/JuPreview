@@ -37,14 +37,16 @@ const els = {
   tagMode: $("tagMode"), tagFmt: $("tagFmt"), tagName: $("tagName"), tagPath: $("tagPath"),
 };
 
-const cores = Math.min(navigator.hardwareConcurrency || 4, 8);
+const cores = Math.min(navigator.hardwareConcurrency || 4, 16);
 const isolated = !!window.crossOriginIsolated;
-const PREVIEW_HEIGHT = 720; // 720 = faster prep; raise to 1080 for a sharper picture
+const PREVIEW_HEIGHT = 540; // fallback preview height; 540 keeps scaling + encoding cheap
 const ANAMORPHIC_FACTOR = 1.5; // horizontal desqueeze applied by the 1.5× button
 const DEFAULT_LUT_URL = "luts/CinemaGamut_CanonLog3-to-BT709_WideDR_33_FF_Ver_2_0.cube";
 const DEFAULT_LUT_LABEL = "Canon WideDR (official .cube)";
-const FIRST_SEGMENT = 3;   // seconds prepared before playback starts (fallback path)
-const SEGMENT = 6;         // seconds per segment after that
+const FIRST_SEGMENT = 2;   // seconds prepared before playback starts (fallback path)
+const SEGMENT = 6;
+// ?full keeps every frame on the CPU path (no lite mode).
+const FULL_RATE = new URLSearchParams(location.search).has("full");         // seconds per segment after that
 // Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
 // WebCodecs can handle (used for testing on machines without HEVC hardware).
 const params = new URLSearchParams(location.search);
@@ -442,7 +444,7 @@ function paintTags() {
     c.status === "hw" ? "GPU · real time" :
     c.status === "native" ? "Browser" :
     c.status === "ready" ? "CPU · ready" :
-    c.status === "working" ? `CPU · ${c.pct}%` :
+    c.status === "working" ? `CPU · ${c.pct}%` + (c.speed ? ` · ${c.speed.toFixed(1)}×` : "") :
     c.status === "failed" ? "Problem" : "Checking";
 }
 function paintInfo(c) {
@@ -464,7 +466,7 @@ function paintInfo(c) {
   rows.push(["Decode",
     c.status === "hw" ? "GPU (WebCodecs)" :
     c.status === "native" ? "Browser" :
-    c.status === "ready" || c.status === "working" ? "CPU (ffmpeg)" + (c.safeMode ? " safe" : "") :
+    c.status === "ready" || c.status === "working" ? "CPU (ffmpeg)" + (c.safeMode ? " safe" : "") + (c.lite ? " lite" : "") :
     c.status === "failed" ? "Failed" : "Checking"]);
   els.infoList.innerHTML = "";
   for (const [k, val] of rows) {
@@ -722,12 +724,17 @@ function initEngine() {
 }
 
 function encodeArgs(clip, inPath, out, seg) {
-  const dec = clip.safeMode ? 1 : Math.min(4, cores); // frame-threaded HEVC decode
+  // Frame-threaded HEVC decode scales almost linearly with threads (measured
+  // 7.5 / 9.9 / 13.4 fps at 2 / 3 / 4 threads on 4 cores), so use them all.
+  const dec = clip.safeMode ? 1 : Math.min(12, Math.max(4, cores));
   const enc = clip.safeMode ? 1 : 2;                  // x264 (never the bottleneck here)
   return [
     "-filter_threads", "1",
     "-thread_type", "frame",
     "-threads", String(dec),
+    // Lite: decode only I and P frames (~8 fps picture, ~20% less work), used
+    // for the first segment and wherever this machine can't keep up otherwise.
+    ...(clip.lite ? ["-skip_frame", "noref"] : []),
     ...(seg ? ["-ss", seg[0].toFixed(3), "-t", seg[1].toFixed(3)] : []),
     "-i", inPath,
     "-map", "0:v:0", "-map", "0:a:0?",
@@ -809,7 +816,14 @@ async function transcode(clip) {
         const seg = clip.segs[clip.nextSeg];
         lastFrame = 0;
         lastAdvance = performance.now();
+        if (clip.nextSeg === 0 && clip.lite === undefined) clip.lite = !FULL_RATE;
+        const segStart = performance.now();
         const ret = await ffmpeg.exec(encodeArgs(clip, inPath, "seg.mp4", seg));
+        // Decide the next segment's mode from how fast this one went: stay in
+        // lite unless full frame rate would still run faster than real time.
+        const speed = seg[1] / ((performance.now() - segStart) / 1000);
+        clip.speed = speed;
+        if (!FULL_RATE) clip.lite = clip.lite ? speed / 1.2 < 1.05 : speed < 1.0;
         if (ret !== 0) throw new Error("decode failed");
         const data = await ffmpeg.readFile("seg.mp4");
         try { await ffmpeg.deleteFile("seg.mp4"); } catch {}
@@ -1114,6 +1128,7 @@ if (params.has("diag")) {
     if (c) {
       const v = c.info && c.info.video;
       lines.push("clip:     " + c.file.name + " · " + c.status);
+      if (c.speed) lines.push("cpu path: " + c.speed.toFixed(2) + "x real time · " + (c.lite ? "lite (I+P frames)" : "full frame rate") + " · " + Math.min(12, Math.max(4, cores)) + " decode threads");
       if (v) lines.push("codec:    " + v.codec + " · " + v.width + "x" + v.height + (v.chroma ? " · " + v.chroma + " " + v.bitDepth + "-bit" : ""));
       if (c.hwConfig) lines.push("decoder:  " + c.hwConfig.hardwareAcceleration);
       if (!nativeResult.has(c)) {
