@@ -106,8 +106,11 @@ const blockRead = (fs) => {
         let b = cache.find((x) => position >= x.start && position < x.end);
         if (!b) {
             const start = position, end = Math.min(size, start + Math.max(BLOCK, length));
+            const t0 = performance.now();
             b = { start, end, data: new Uint8Array(reader.readAsArrayBuffer(file.slice(start, end))) };
             self.__jpReads++;
+            // Report each block read so the page's ?diag panel can show disk speed.
+            self.postMessage({ type: FFMessageType.LOG, data: { type: "jp", message: `[jp-read] ${end - start} ${Math.round(performance.now() - t0)}` } });
             cache.push(b);
             if (cache.length > 2)
                 cache.shift();   // keep two: e.g. the index at one end, the media at the other

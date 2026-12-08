@@ -122,6 +122,13 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   file, to test the slow path on a capable laptop.
   `?newcore` uses the slim custom decoder build in `vendor/core-next` (see
   `tools/core-build/README.md`).
+  `?engines=2` (up to 4) runs several decoders side by side on consecutive
+  segments; default 1, since it delays the first picture.
+- Streamed clips don't start playing until enough is prepared to play through
+  without stopping ("Buffering · plays in ~Ns"). If playback catches up with
+  preparation anyway, it pauses and resumes the same way. `?diag` has a
+  "cpu detail" block: engine timings, buffer, stalls, disk read speed and
+  per-segment speed.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
