@@ -108,7 +108,12 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 
 ## Tuning
 
-- `PREVIEW_HEIGHT` in `app.js` — `720` by default (fallback path only).
+- `PREVIEW_HEIGHT` in `app.js` — `540` by default (fallback path only).
+- CPU path speed (Alpha 1.5): decode uses up to 12 threads (it scales almost
+  linearly), the first segment is 2 s, and **lite mode** decodes only I and P
+  frames (about 8 fps, ~20-45% less work). Lite is used for the first segment
+  and stays on while the machine can't keep up at full frame rate. `?full`
+  turns lite off.
 - `FIRST_SEGMENT` / `SEGMENT` in `app.js` — fallback segment lengths.
 - Troubleshooting switches: `?diag` shows a live panel (decoded fps, upload
   time, frame format, whether the browser can play the file itself);
