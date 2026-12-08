@@ -16,7 +16,8 @@ machine; the site is just static files.
   Silicon Macs), the clip plays **instantly** at full resolution — JuPreview
   reads the file straight off disk and hands it to the browser's WebCodecs
   decoder. No preparation, instant scrubbing, LPCM audio included. The clip
-  shows an **instant** chip, and the build tag shows **HW ✓**.
+  shows an **Instant** chip, and the header's **GPU decode** chip reads
+  **HEVC 422** (it reads **Off** where the fast path isn't available).
 - **Fallback path:** everywhere else, ffmpeg.wasm decodes the clip on the CPU
   in short segments (3 s, then 6 s each) that stream into the player, so the
   picture appears after the first few seconds instead of after the whole
@@ -28,10 +29,22 @@ machine; the site is just static files.
   colour-science) takes over. **.cube** still loads any other LUT on top;
   click the ✕ name to return to the Canon default.
 - **1.5× desqueeze** — one button (or **A**) stretches the image horizontally
-  for anamorphic footage. Display-only: saved proxies stay as recorded.
+  for anamorphic footage. Display-only.
   The factor is `ANAMORPHIC_FACTOR` at the top of `app.js` if you ever shoot
   1.33× or 2×.
 - Space = play/pause · L = toggle LUT · A = desqueeze.
+
+## Look (Alpha 1.4)
+
+Amber phosphor interface in the same palette as JuMeter (`#ffb020` bright,
+`#a8740f` dim, `#593d08` faint, `#0b0906` tube black), Silkscreen pixel font,
+scan lines over the interface only (never over the picture). Header chips show
+the engine threads, WebGL and GPU decode state for the machine you're on.
+
+A short load screen (a dark room lit only by a pixel CRT that switches on)
+plays once per browser session. Click or press any key to skip it. The scene
+is `splash-monitor.svg`; the timing lives in the small script at the bottom of
+`index.html`.
 
 ## Deploy to GitHub Pages
 
@@ -96,7 +109,9 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 ## Layout
 
 ```
-index.html                 UI
+index.html                 UI and load screen
+splash-monitor.svg         load screen artwork
+fonts/                     Silkscreen pixel font (SIL Open Font License, see OFL.txt)
 app.js                     app logic (clip queue, engine, WebGL LUT pipeline)
 mp4demux.js                reads the MP4/MOV index straight from disk
 hwplayer.js                fast path: WebCodecs decode + Web Audio LPCM playback

@@ -32,6 +32,9 @@ const els = {
   cubeBtn: $("cubeBtn"), anaBtn: $("anaBtn"), buildTag: $("buildTag"),
   canvas: $("glCanvas"), fallbackVideo: $("fallbackVideo"),
   viewport: $("viewport"),
+  chipGL: $("chipGL"), chipHW: $("chipHW"), clipCount: $("clipCount"),
+  prepFill: $("prepFill"), bandFill: $("bandFill"), infoList: $("infoList"),
+  tagMode: $("tagMode"), tagFmt: $("tagFmt"), tagName: $("tagName"), tagPath: $("tagPath"),
 };
 
 const cores = Math.min(navigator.hardwareConcurrency || 4, 8);
@@ -58,9 +61,17 @@ function notify(msg, ms = 5000) {
 }
 
 /* ── environment line ────────────────────────────────── */
+function setChip(el, value, off, title) {
+  el.querySelector("b").textContent = value;
+  el.classList.toggle("off", !!off);
+  if (title !== undefined) el.title = title;
+}
 function setEnv(extra) {
-  const iso = isolated ? `<b>${cores} threads</b>` : "single-thread";
-  els.env.innerHTML = `engine: ${iso}${extra ? " · " + extra : ""}`;
+  setChip(els.env, isolated ? `${cores} thr` : "1 thr", !isolated,
+    (isolated ? `Fallback decoder runs on ${cores} threads.` : "Single-threaded: reload the page once to enable threads.") +
+    (extra ? " " + extra : ""));
+  if (extra && /loading/.test(extra)) els.env.querySelector("b").textContent = "loading";
+  if (extra && /failed/.test(extra)) setChip(els.env, "failed", true);
 }
 setEnv(isolated ? "" : "reload once to enable");
 
@@ -258,6 +269,7 @@ function applyMode() {
   redraw = true;
   els.lutLog.classList.toggle("on", !showing709);
   els.lut709.classList.toggle("on", showing709);
+  paintTags();
 }
 els.lutLog.addEventListener("click", () => { showing709 = false; applyMode(); });
 els.lut709.addEventListener("click", () => { showing709 = true; applyMode(); });
@@ -301,7 +313,7 @@ els.cubeInput.addEventListener("change", async () => {
     els.lutName.style.cursor = "pointer";
     showing709 = true;
     applyMode();
-    notify(`Loaded ${f.name} (${N}×${N}×${N})`);
+    notify(`Loaded ${f.name} (${cube.N}×${cube.N}×${cube.N})`);
   } catch (e) {
     notify(e.message || "Couldn't load that .cube file");
   }
@@ -327,6 +339,7 @@ function applyDesqueeze() {
   els.anaBtn.classList.toggle("on", desqueeze !== 1);
   els.fallbackVideo.style.transform = desqueeze === 1 ? "" : `scaleX(${desqueeze})`;
   redraw = true;
+  paintTags();
   // canvas path picks the new width up on the next drawn frame
 }
 els.anaBtn.textContent = ANAMORPHIC_FACTOR + "×";
@@ -349,29 +362,107 @@ function fmtTime(s) {
   return [h, m, sec].map((n) => String(n).padStart(2, "0")).join(":");
 }
 
+function clipState(c) {
+  const streaming = c.status === "working" && c.segData && c.segData.length;
+  return c.status === "hw"      ? ["ok", "Instant", 100, "Decoded by this computer's graphics chip: no preparation needed"] :
+         c.status === "ready"   ? ["ok", "Ready", 100] :
+         c.status === "native"  ? ["ok", "Native", 100, "Plays natively in this browser"] :
+         streaming              ? ["run", "Playable", c.pct] :
+         c.status === "working" ? ["run", `Prep ${c.pct}%`, c.pct] :
+         c.status === "queued"  ? ["wait", "Queued", 0] :
+         c.status === "probing" ? ["wait", "Checking", 0] :
+                                  ["bad", "Problem", 0, c.error];
+}
+
 function renderClips() {
   els.clipList.innerHTML = "";
+  els.clipCount.textContent = clips.length ? `Clips ${clips.length}` : "Clips";
   for (const c of clips) {
+    const [kind, label, pct, title] = clipState(c);
     const b = document.createElement("button");
-    b.className = "clip" + (c === activeClip ? " active" : "");
-    const streaming = c.status === "working" && c.segData && c.segData.length;
-    const chip =
-      c.status === "hw"      ? `<span class="chip native" title="Decoded by this computer's graphics chip — no preparation needed">instant</span>` :
-      c.status === "ready"   ? `<span class="chip ready">ready</span>` :
-      c.status === "native"  ? `<span class="chip native">plays natively</span>` :
-      streaming              ? `<span class="chip working">playable · ${c.pct}% ready</span>` :
-      c.status === "working" ? `<span class="chip working">preparing ${c.pct}%</span>` :
-      c.status === "queued"  ? `<span class="chip queued">queued</span>` :
-      c.status === "probing" ? `<span class="chip queued">checking</span>` :
-                               `<span class="chip failed">failed</span>`;
-    const name = document.createElement("div");
+    b.className = `clip ${kind}` + (c === activeClip ? " active" : "");
+    const top = document.createElement("div");
+    top.className = "top";
+    const name = document.createElement("span");
     name.className = "name";
     name.textContent = c.file.name;
-    b.appendChild(name);
-    b.insertAdjacentHTML("beforeend", `<div class="meta">${chip}<span>${fmtSize(c.file.size)}</span></div>
-      ${c.status === "working" ? `<div class="bar"><i style="width:${c.pct}%"></i></div>` : ""}`);
+    name.title = c.file.name;
+    const chip = document.createElement("span");
+    chip.className = `chip ${kind}`;
+    chip.textContent = label;
+    if (title) chip.title = title;
+    top.append(name, chip);
+    const meter = document.createElement("div");
+    meter.className = "meter";
+    const fill = document.createElement("i");
+    fill.style.width = (pct || 0) + "%";
+    const meta = document.createElement("span");
+    meta.textContent = fmtSize(c.file.size) + (c.status === "working" ? ` · ${c.pct}%` : "");
+    meter.append(fill, meta);
+    b.append(top, meter);
     b.addEventListener("click", () => selectClip(c));
     els.clipList.appendChild(b);
+  }
+  if (activeClip) { paintTags(); paintInfo(activeClip); }
+}
+
+/* ── viewport tags + clip info ───────────────────────── */
+function fmtRate(v) {
+  if (!v || !v.count || !v.duration) return "";
+  const fps = v.count / (v.duration / 1e6);
+  return (Math.abs(fps - Math.round(fps)) < 0.02 ? Math.round(fps) : fps.toFixed(2)) + "p";
+}
+function paintTags() {
+  const c = activeClip;
+  if (!c) return;
+  els.tagMode.textContent = showing709
+    ? "709 · " + (lutMode === 2 ? (cubeLoadedName ? "Cube" : "Canon LUT") : "Built-in")
+    : "Log";
+  const v = c.info && c.info.video && !c.info.video.unsupported ? c.info.video : null;
+  const fmt = [];
+  if (v) fmt.push(`${v.width}×${v.height}`);
+  const r = fmtRate(v);
+  if (r) fmt.push(r);
+  if (desqueeze !== 1) fmt.push(`${desqueeze}× desqueeze`);
+  els.tagFmt.textContent = fmt.join(" · ");
+  els.tagFmt.style.visibility = fmt.length ? "" : "hidden";
+  els.tagName.textContent = c.file.name;
+  els.tagPath.textContent =
+    c.status === "hw" ? "GPU · real time" :
+    c.status === "native" ? "Browser" :
+    c.status === "ready" ? "CPU · ready" :
+    c.status === "working" ? `CPU · ${c.pct}%` :
+    c.status === "failed" ? "Problem" : "Checking";
+}
+function paintInfo(c) {
+  const rows = [];
+  const v = c.info && c.info.video && !c.info.video.unsupported ? c.info.video : null;
+  const a = c.info && c.info.audio;
+  if (v) {
+    const fam = { hevc: "HEVC", avc: "H.264", vp9: "VP9" }[v.family] || v.family;
+    rows.push(["Codec", fam + (v.chroma ? ` ${v.chroma}` : "") + (v.bitDepth ? ` ${v.bitDepth}-bit` : "")]);
+    rows.push(["Size", `${v.width}×${v.height}`]);
+    const r = fmtRate(v);
+    if (r) rows.push(["Rate", r]);
+  } else if (c.info && c.info.video) {
+    rows.push(["Codec", String(c.info.video.family || "unknown")]);
+  }
+  if (a) rows.push(["Audio", a.family === "pcm" ? `PCM ${a.bits}-bit ${a.channels}ch` : String(a.family)]);
+  if (c.duration) rows.push(["Duration", fmtTime(c.duration)]);
+  rows.push(["File", fmtSize(c.file.size)]);
+  rows.push(["Decode",
+    c.status === "hw" ? "GPU (WebCodecs)" :
+    c.status === "native" ? "Browser" :
+    c.status === "ready" || c.status === "working" ? "CPU (ffmpeg)" + (c.safeMode ? " safe" : "") :
+    c.status === "failed" ? "Failed" : "Checking"]);
+  els.infoList.innerHTML = "";
+  for (const [k, val] of rows) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const ks = document.createElement("span"), vs = document.createElement("span");
+    ks.textContent = k; vs.textContent = val;
+    row.append(ks, vs);
+    els.infoList.appendChild(row);
   }
 }
 
@@ -382,6 +473,7 @@ const playable = (c) =>
 function selectClip(c) {
   const changed = activeClip !== c;
   activeClip = c;
+  document.body.classList.add("has-clip");
   renderClips();
   els.empty.style.display = "none";
   if (playable(c)) {
@@ -396,6 +488,7 @@ function selectClip(c) {
     stopPlayback();
     els.prep.style.display = "flex";
     els.prepPct.textContent = (c.pct || 0) + "%";
+    els.prepFill.style.width = (c.pct || 0) + "%";
     els.prepSpeed.textContent = "";
     els.prepWhat.textContent =
       c.status === "queued" ? "Waiting for the engine…" :
@@ -416,9 +509,9 @@ function destroyHw() {
 function makeHwPlayer(c) {
   const p = new HwPlayer(c.file, c.info, c.hwConfig);
   p.clip = c;
-  p.addEventListener("play", () => (els.playBtn.textContent = "❚❚"));
-  p.addEventListener("pause", () => (els.playBtn.textContent = "▶"));
-  p.addEventListener("ended", () => (els.playBtn.textContent = "▶"));
+  p.addEventListener("play", () => setPlayLabel(true));
+  p.addEventListener("pause", () => setPlayLabel(false));
+  p.addEventListener("ended", () => setPlayLabel(false));
   p.addEventListener("timeupdate", tick);
   p.addEventListener("error", () => {
     // GPU decoder refused this clip after all: fall back to ffmpeg.wasm.
@@ -556,6 +649,7 @@ function paintPrep() {
   const j = currentJob;
   if (!j) return;
   els.prepPct.textContent = (j.pct || 0) + "%";
+  els.prepFill.style.width = (j.pct || 0) + "%";
   const secs = jobStart ? Math.round((performance.now() - jobStart) / 1000) : 0;
   const bits = [];
   if (j.safeMode) bits.push("safe mode");
@@ -883,8 +977,11 @@ els.playBtn.addEventListener("click", () => {
   const v = player();
   v.paused ? v.play().catch(() => {}) : v.pause();
 });
-video.addEventListener("play", () => (els.playBtn.textContent = "❚❚"));
-video.addEventListener("pause", () => (els.playBtn.textContent = "▶"));
+function setPlayLabel(playing) { els.playBtn.textContent = playing ? "❚❚ Pause" : "▶ Play"; }
+for (const v of [video, els.fallbackVideo]) {
+  v.addEventListener("play", () => setPlayLabel(true));
+  v.addEventListener("pause", () => setPlayLabel(false));
+}
 
 let scrubbing = false;
 els.seek.addEventListener("input", () => {
@@ -898,6 +995,11 @@ function tick() {
   const v = player();
   els.tc.textContent = `${fmtTime(v.currentTime)} / ${fmtTime(v.duration)}`;
   if (!scrubbing && v.duration) els.seek.value = Math.round((v.currentTime / v.duration) * 1000);
+  const pct = v.duration ? Math.min(100, (v.currentTime / v.duration) * 100) : 0;
+  els.bandFill.style.width = pct + "%";
+  // timecode rides just right of the leading edge, but never off the end
+  const w = els.tc.offsetWidth + 16;
+  els.tc.style.left = `min(calc(${pct}% + 8px), calc(100% - ${w}px))`;
 }
 video.addEventListener("timeupdate", tick);
 video.addEventListener("loadedmetadata", tick);
@@ -930,13 +1032,12 @@ if (isolated) setTimeout(() => { initEngine().catch(() => {}); }, 1500);
 // back-forward cache on reload — force a clean load so no ghost frame lingers.
 window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
-// Stamp WebGL / fast-path state next to the build number so it's obvious per-machine.
-els.buildTag.textContent = els.buildTag.textContent.trim() + (glOK ? "  ·  GL ✓" : "  ·  GL ✗");
+// Show WebGL / GPU decode state in the header chips so it's obvious per-machine.
+setChip(els.chipGL, glOK ? "OK" : "Off", !glOK, glOK ? "WebGL2 on: Log/709 colour preview available." : "WebGL2 is off in this browser: no colour preview.");
 hevcHardwareCheck().then((ok) => {
-  els.buildTag.textContent += ok ? "  ·  HW ✓" : "  ·  HW ✗";
-  els.buildTag.title = ok
+  setChip(els.chipHW, ok ? "HEVC 422" : "Off", !ok, ok
     ? "This computer can decode Canon HEVC 4:2:2 in hardware: camera clips play instantly."
-    : "No hardware decoder for Canon HEVC 4:2:2 here: camera clips are prepared by the slower in-browser decoder.";
+    : "No hardware decoder for Canon HEVC 4:2:2 here: camera clips are prepared by the slower in-browser decoder.");
 });
 
 /* Ask WebCodecs whether a typical Canon R5 clip (HEVC Rext 4:2:2 10-bit 4K) can be hardware-decoded. */
