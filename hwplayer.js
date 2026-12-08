@@ -12,6 +12,44 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MAX_QUEUE = 4;        // decoded frames held ahead of the clock
 const AUDIO_AHEAD = 1.0;    // seconds of audio scheduled ahead
 
+/* ── batched file reads ─────────────────────────────────
+ * Reading every frame with its own File.slice() costs one trip through the
+ * browser's file system (and, on managed laptops, often an antivirus check)
+ * per frame. On a work laptop that capped playback at a frame every few
+ * seconds. Instead read big blocks and hand frames out of memory, fetching
+ * the next block in the background before it's needed. */
+const BLOCK = 32 * 1024 * 1024;
+class BlockReader {
+  constructor(file, block, stats) {
+    this.file = file; this.block = block; this.stats = stats;
+    this.blocks = [];          // { start, end, data: Promise<Uint8Array> }
+  }
+  load(start, len) {
+    const end = Math.min(this.file.size, start + Math.max(len, this.block));
+    const b = { start, end };
+    b.data = (async () => {
+      const t0 = performance.now();
+      const u8 = new Uint8Array(await this.file.slice(start, end).arrayBuffer());
+      const st = this.stats;
+      if (st) { st.reads++; st.readMs += performance.now() - t0; st.readBytes += end - start; }
+      return u8;
+    })();
+    b.data.catch(() => { const k = this.blocks.indexOf(b); if (k >= 0) this.blocks.splice(k, 1); });
+    this.blocks.push(b);
+    while (this.blocks.length > 3) this.blocks.shift();
+    return b;
+  }
+  async read(off, len) {
+    let b = this.blocks.find((x) => off >= x.start && off + len <= x.end);
+    if (!b) b = this.load(off, len);
+    // Past halfway through this block: start fetching the next one.
+    if (off - b.start > (b.end - b.start) / 2 && b.end < this.file.size &&
+        !this.blocks.some((x) => x.start === b.end)) this.load(b.end, 0);
+    const u8 = await b.data;
+    return u8.subarray(off - b.start, off - b.start + len);
+  }
+}
+
 let sharedCtx = null;
 function audioCtx() {
   if (!sharedCtx) {
@@ -96,7 +134,9 @@ export class HwPlayer extends EventTarget {
     this.lastTimeupdate = 0;
     this.frameDur = this.v.count ? this.v.duration / this.v.count : 40000;
     // Counters for the ?diag panel.
-    this.stats = { fed: 0, out: 0, shown: 0, skipped: 0, format: "", coded: "", outTimes: [] };
+    this.stats = { fed: 0, out: 0, shown: 0, skipped: 0, format: "", coded: "", outTimes: [], reads: 0, readMs: 0, readBytes: 0 };
+    this.videoReader = new BlockReader(file, BLOCK, this.stats);
+    this.audioReader = new BlockReader(file, 4 * 1024 * 1024, null);
 
     // Keyframe index (decode order) for seeking.
     this.keys = [];
@@ -200,7 +240,7 @@ export class HwPlayer extends EventTarget {
         if (this.queue.length >= MAX_QUEUE || this.decoder.decodeQueueSize > 3) { await sleep(5); continue; }
         const i = this.next++;
         this.stats.fed++;
-        const data = await this.file.slice(v.offset[i], v.offset[i] + v.size[i]).arrayBuffer();
+        const data = await this.videoReader.read(v.offset[i], v.size[i]);
         if (gen !== this.gen) return;
         this.decoder.decode(new EncodedVideoChunk({
           type: v.key[i] ? "key" : "delta",
@@ -267,7 +307,7 @@ export class HwPlayer extends EventTarget {
         if (when > ctx.currentTime + AUDIO_AHEAD) { await sleep(100); continue; }
         c++;
         if (!ch.bytes) continue;
-        const bytes = await this.file.slice(ch.offset, ch.offset + ch.bytes).arrayBuffer();
+        const bytes = (await this.audioReader.read(ch.offset, ch.bytes)).slice().buffer;
         if (myGen !== this.audioGen) return;
         const skip = first ? Math.max(0, Math.floor((t0 - ch.start) * a.sampleRate)) : 0;
         first = false;
@@ -299,6 +339,7 @@ export class HwPlayer extends EventTarget {
     try { this.decoder && this.decoder.state !== "closed" && this.decoder.close(); } catch {}
     for (const f of this.queue) f.close();
     this.queue = [];
+    this.videoReader.blocks = []; this.audioReader.blocks = [];
     if (this.current) { this.current.close(); this.current = null; }
     if (this.pending) { this.pending.close(); this.pending = null; }
   }
