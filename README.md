@@ -148,6 +148,12 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   the time the next segment takes. Tried and dropped (no gain): mimalloc,
   hand-written wasm SIMD for 10-bit motion compensation (clang already
   vectorises the C), LTO.
+- Alpha 1.6.1: `-skip_loop_filter all` on every CPU decode. R5 clips barely
+  use deblocking (output is bit-identical), but with slice threads the
+  frame-wide filter pass still cost ~10-20%. `?deblock` keeps the filter.
+  Checked and not worth changing: output size (360p vs 540p) and scaler
+  (neighbor vs fast_bilinear) made no measurable difference; scale + encode
+  is ~13% of the time. HEVC has no `lowres` mode in FFmpeg.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 

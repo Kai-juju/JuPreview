@@ -52,6 +52,7 @@ const FULL_RATE = new URLSearchParams(location.search).has("full");
 const NEW_CORE = new URLSearchParams(location.search).has("newcore");   // force the custom build
 const OLD_CORE = new URLSearchParams(location.search).has("oldcore");   // force the stock build
 const NO_SLICE = new URLSearchParams(location.search).has("noslice");   // lite mode without slice threads
+const NO_SKIPLF = new URLSearchParams(location.search).has("deblock");   // keep the deblocking filter
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
@@ -870,6 +871,10 @@ function encodeArgs(clip, inPath, out, seg, n = 1, lite = clip.lite) {
     // Lite: decode only I and P frames (~8 fps picture, ~20% less work), used
     // for the first segment and wherever this machine can't keep up otherwise.
     ...(lite ? ["-skip_frame", "noref"] : []),
+    // Skip deblocking: the R5 stream barely uses it (output is bit-identical),
+    // but with slice threads the frame-wide filter pass still costs ~10-20%.
+    // Other cameras' clips may look slightly blockier, which is fine here.
+    ...(NO_SKIPLF ? [] : ["-skip_loop_filter", "all"]),
     ...(seg ? ["-ss", seg[0].toFixed(3), "-t", seg[1].toFixed(3)] : []),
     "-i", inPath,
     "-map", "0:v:0", "-map", "0:a:0?",
