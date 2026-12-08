@@ -1126,6 +1126,7 @@ if (params.has("diag")) {
         "  decoded fps:   " + fps(st.outTimes) + "   (needs " + (1e6 / hwPlayer.frameDur).toFixed(0) + ")",
         "  fed / out:     " + st.fed + " / " + st.out + "   decoder queue " + (hwPlayer.decoder ? hwPlayer.decoder.decodeQueueSize : "-"),
         "  held frames:   " + hwPlayer.queue.length,
+        "  file reads:    " + st.reads + (st.reads ? " · " + (st.readMs / st.reads).toFixed(0) + " ms each · " + (st.readBytes / 1e6 / Math.max(st.readMs / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
         "  frame format:  " + st.format + " " + st.coded,
         "  clock:         " + hwPlayer.currentTime.toFixed(2) + "s · " + (hwPlayer.paused ? "paused" : "playing") + (hwPlayer.useAudioClock ? " · audio clock" : ""),
       );
