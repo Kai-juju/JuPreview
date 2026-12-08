@@ -53,6 +53,7 @@ const HW_ALL = params.has("wc");
 
 /* ── notices ─────────────────────────────────────────── */
 let noticeTimer = null;
+els.notice.addEventListener("click", () => (els.notice.style.display = "none"));
 function notify(msg, ms = 5000) {
   els.notice.textContent = msg;
   els.notice.style.display = "block";
@@ -1032,13 +1033,36 @@ if (isolated) setTimeout(() => { initEngine().catch(() => {}); }, 1500);
 // back-forward cache on reload — force a clean load so no ghost frame lingers.
 window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
 
-// Show WebGL / GPU decode state in the header chips so it's obvious per-machine.
-setChip(els.chipGL, glOK ? "OK" : "Off", !glOK, glOK ? "WebGL2 on: Log/709 colour preview available." : "WebGL2 is off in this browser: no colour preview.");
+// Show graphics acceleration / GPU decode state in the header chips so it's obvious per-machine.
+const accel = accelerationState();
+setChip(els.chipGL, accel.on ? "On" : "Off", !accel.on, accel.on
+  ? `Browser graphics acceleration is on (${accel.renderer}).`
+  : `Browser graphics acceleration is off${accel.renderer ? ` (drawing with ${accel.renderer})` : ""}. Previews will be slow.`);
 hevcHardwareCheck().then((ok) => {
   setChip(els.chipHW, ok ? "HEVC 422" : "Off", !ok, ok
     ? "This computer can decode Canon HEVC 4:2:2 in hardware: camera clips play instantly."
     : "No hardware decoder for Canon HEVC 4:2:2 here: camera clips are prepared by the slower in-browser decoder.");
+  if (!accel.on) {
+    const where = /Edg\//.test(navigator.userAgent) ? "edge://settings/system" : "chrome://settings/system";
+    notify(`Graphics acceleration is off in this browser, so previews will be slow. To fix it: open ${where}, turn on "Use graphics acceleration when available", then click Relaunch. If the setting is locked, ask IT to enable it. (Click to dismiss.)`, 0);
+  } else if (!ok && /Edg\//.test(navigator.userAgent) && !HW_OFF) {
+    notify("Edge can't decode Canon HEVC here, so camera clips take the slower path. Installing \"HEVC Video Extensions\" from the Microsoft Store (or using Chrome) usually fixes this. (Click to dismiss.)", 0);
+  }
 });
+
+/* Is the browser drawing with the GPU? WebGL falls back to a software renderer
+   (SwiftShader, Microsoft Basic Render Driver, llvmpipe) when acceleration is off. */
+function accelerationState() {
+  if (!glOK) return { on: false, renderer: "" };
+  let renderer = "";
+  try {
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    renderer = String(gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER) || "");
+  } catch {}
+  const software = /swiftshader|basic render|llvmpipe|softpipe|software/i.test(renderer);
+  const short = renderer.replace(/^ANGLE \((.*)\)$/, "$1").split(",").slice(0, 2).join(",").trim();
+  return { on: !software, renderer: software ? "software rendering" : short || "GPU" };
+}
 
 /* Ask WebCodecs whether a typical Canon R5 clip (HEVC Rext 4:2:2 10-bit 4K) can be hardware-decoded. */
 async function hevcHardwareCheck() {

@@ -39,7 +39,10 @@ machine; the site is just static files.
 Amber phosphor interface in the same palette as JuMeter (`#ffb020` bright,
 `#a8740f` dim, `#593d08` faint, `#0b0906` tube black), Silkscreen pixel font,
 scan lines over the interface only (never over the picture). Header chips show
-the engine threads, WebGL and GPU decode state for the machine you're on.
+the engine threads, browser graphics acceleration (**Accel**) and GPU decode
+state for the machine you're on. If acceleration is off (WebGL is missing or
+running on a software renderer such as SwiftShader or Microsoft Basic Render
+Driver), a notice tells the user how to turn it on in Chrome or Edge.
 
 A short load screen (a dark room lit only by a pixel CRT that switches on)
 plays once per browser session. Click or press any key to skip it. The scene
