@@ -29,22 +29,28 @@ class BlockReader {
     const b = { start, end };
     b.data = (async () => {
       const t0 = performance.now();
-      const u8 = new Uint8Array(await this.file.slice(start, end).arrayBuffer());
+      // Four reads in parallel: on slow disks / shares this beats one long read.
+      const parts = 4, step = Math.ceil((end - start) / parts);
+      const bufs = await Promise.all(Array.from({ length: parts }, (_, k) =>
+        this.file.slice(start + k * step, Math.min(end, start + (k + 1) * step)).arrayBuffer()));
+      const u8 = new Uint8Array(end - start);
+      let o = 0;
+      for (const x of bufs) { u8.set(new Uint8Array(x), o); o += x.byteLength; }
       const st = this.stats;
       if (st) { st.reads++; st.readMs += performance.now() - t0; st.readBytes += end - start; }
       return u8;
     })();
     b.data.catch(() => { const k = this.blocks.indexOf(b); if (k >= 0) this.blocks.splice(k, 1); });
     this.blocks.push(b);
-    while (this.blocks.length > 3) this.blocks.shift();
+    while (this.blocks.length > 4) this.blocks.shift();
     return b;
   }
   async read(off, len) {
     let b = this.blocks.find((x) => off >= x.start && off + len <= x.end);
     if (!b) b = this.load(off, len);
     // Past halfway through this block: start fetching the next one.
-    if (off - b.start > (b.end - b.start) / 2 && b.end < this.file.size &&
-        !this.blocks.some((x) => x.start === b.end)) this.load(b.end, 0);
+    // Keep the next block loading from the moment this one is in use.
+    if (b.end < this.file.size && !this.blocks.some((x) => x.start === b.end)) this.load(b.end, 0);
     const u8 = await b.data;
     return u8.subarray(off - b.start, off - b.start + len);
   }

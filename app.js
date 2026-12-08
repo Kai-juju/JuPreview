@@ -50,7 +50,8 @@ const SEGMENT = 6;         // seconds per segment after that
 const params = new URLSearchParams(location.search);
 const HW_OFF = params.has("nohw");
 const HW_ALL = params.has("wc");
-const NATIVE_FIRST = params.has("native");  // try the browser's own <video> before the fast path
+// ?fast tries the WebCodecs fast path before the browser's own player.
+const FAST_FIRST = params.has("fast") || HW_ALL;
 
 /* ── notices ─────────────────────────────────────────── */
 let noticeTimer = null;
@@ -909,8 +910,8 @@ async function classify(clip) {
   clip.duration = info ? info.duration : 0;
   const v = info && info.video;
 
-  // Fast path first for camera HEVC (4:2:2 / LPCM won't play in <video> anyway).
-  const hwFirst = v && !v.unsupported && glOK && !HW_OFF && !NATIVE_FIRST &&
+  // ?fast: try the WebCodecs fast path before the browser's own player.
+  const hwFirst = v && !v.unsupported && glOK && !HW_OFF && FAST_FIRST &&
     (HW_ALL || (v.family === "hevc" && (v.profile === 4 || !info.audio || info.audio.family === "pcm")));
   const tryHw = async () => {
     const cfg = await decoderConfig(info, { hardware: !HW_ALL });
@@ -922,8 +923,10 @@ async function classify(clip) {
   if (hwFirst && (await tryHw())) return;
 
   // HEVC Rext (4:2:2) never plays natively without the hardware path: skip the 6 s probe.
-  const hopeless = !NATIVE_FIRST && v && v.family === "hevc" && v.profile === 4;
-  const nativeUrl = hopeless ? null : await probeNative(clip.file);
+  // The browser's own player first: where it can decode the clip (Chrome on
+  // Intel Gen11+ handles Canon HEVC 4:2:2), its media pipeline reads and
+  // paces the file far better than anything a page can do.
+  const nativeUrl = await probeNative(clip.file);
   if (nativeUrl) {
     clip.playUrl = nativeUrl;
     clip.status = "native";
