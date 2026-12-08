@@ -46,7 +46,11 @@ const DEFAULT_LUT_LABEL = "Canon WideDR (official .cube)";
 const FIRST_SEGMENT = 2;   // seconds prepared before playback starts (fallback path)
 const SEGMENT = 6;
 // ?full keeps every frame on the CPU path (no lite mode).
-const FULL_RATE = new URLSearchParams(location.search).has("full");         // seconds per segment after that
+const FULL_RATE = new URLSearchParams(location.search).has("full");
+// ?newcore tries the slim custom decoder build (FFmpeg 8 with browser SIMD,
+// R5 / FX formats only) before it becomes the default.
+const NEW_CORE = new URLSearchParams(location.search).has("newcore");
+const CORE_DIR = NEW_CORE ? "vendor/core-next/" : "vendor/core/";         // seconds per segment after that
 // Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
 // WebCodecs can handle (used for testing on machines without HEVC hardware).
 const params = new URLSearchParams(location.search);
@@ -677,7 +681,7 @@ function abs(p) { return new URL(p, window.location.href).href; }
 function initEngine() {
   if (engineReady) return engineReady;
   if (!isolated) return Promise.reject(new Error("not isolated"));
-  setEnv("loading decoder (32 MB, first time only)…");
+  setEnv(`loading decoder (${NEW_CORE ? 7 : 32} MB, first time only)…`);
   ffmpeg = new FFmpeg();
   ffmpeg.on("log", ({ message }) => {
     logTail.push(message);
@@ -710,9 +714,9 @@ function initEngine() {
   });
   engineReady = ffmpeg
     .load({
-      coreURL: abs("vendor/core/ffmpeg-core.js"),
-      wasmURL: abs("vendor/core/ffmpeg-core.wasm"),
-      workerURL: abs("vendor/core/ffmpeg-core.worker.js"),
+      coreURL: abs(CORE_DIR + "ffmpeg-core.js"),
+      wasmURL: abs(CORE_DIR + "ffmpeg-core.wasm"),
+      workerURL: abs(CORE_DIR + "ffmpeg-core.worker.js"),
     })
     .then(() => setEnv(""))
     .catch((e) => {
@@ -1124,6 +1128,7 @@ if (params.has("diag")) {
       "browser:  " + (navigator.userAgent.match(/(Edg|Chrome)\/[\d.]+/g) || [navigator.userAgent]).join(" "),
       "gpu:      " + renderer,
       "threads:  " + cores + (isolated ? " (isolated)" : " (not isolated)"),
+      "engine:   " + (NEW_CORE ? "custom build (core-next)" : "stock ffmpeg.wasm 0.12"),
     ];
     if (c) {
       const v = c.info && c.info.video;
