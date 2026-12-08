@@ -73,7 +73,9 @@ function hevcCodec(entry, dv, b) {
   const level = dv.getUint8(o + 12);
   let s = `${entry}.${["", "A", "B", "C"][space]}${profile}.${hex(rev)}.${tier ? "H" : "L"}${level}`;
   for (const c of cons) s += "." + hex(c);
-  return { codec: s, profile };
+  const chroma = ["4:0:0", "4:2:0", "4:2:2", "4:4:4"][dv.getUint8(o + 16) & 3];
+  const bitDepth = (dv.getUint8(o + 17) & 7) + 8;
+  return { codec: s, profile, chroma, bitDepth };
 }
 function avcCodec(entry, dv, b) {
   const o = b.body;
