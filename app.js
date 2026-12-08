@@ -16,7 +16,7 @@
  */
 
 import { FFmpeg } from "./vendor/ffmpeg/index.js";
-import { demux, demuxReads } from "./mp4demux.js";
+import { demux, demuxReads, takeHead } from "./mp4demux.js";
 import { HwPlayer, decoderConfig } from "./hwplayer.js";
 
 /* ── DOM ─────────────────────────────────────────────── */
@@ -49,7 +49,8 @@ const SEGMENT = 6;
 const FULL_RATE = new URLSearchParams(location.search).has("full");
 // ?newcore tries the slim custom decoder build (FFmpeg 8 with browser SIMD,
 // R5 / FX formats only) before it becomes the default.
-const NEW_CORE = new URLSearchParams(location.search).has("newcore");
+const NEW_CORE = new URLSearchParams(location.search).has("newcore");   // force the custom build
+const OLD_CORE = new URLSearchParams(location.search).has("oldcore");   // force the stock build
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
@@ -75,7 +76,18 @@ async function readTest(file) {
   }
   return out;
 }
-const CORE_DIR = NEW_CORE ? "vendor/core-next/" : "vendor/core/";         // seconds per segment after that
+const CORE_NEXT = "vendor/core-next/", CORE_STOCK = "vendor/core/";
+/* The custom build (7 MB, faster HEVC) handles what Canon R5 / Sony FX5
+ * cameras record: HEVC or H.264 with AAC or PCM audio. Anything else, and any
+ * clip the custom build fails on, uses the stock build. */
+function coreFor(clip) {
+  if (NEW_CORE) return CORE_NEXT;
+  if (OLD_CORE || clip.coreFailed) return CORE_STOCK;
+  const info = clip.info, v = info && info.video, a = info && info.audio;
+  const videoOK = v && (v.family === "hevc" || v.family === "avc");
+  const audioOK = !a || a.family === "mp4a" || a.family === "pcm";
+  return videoOK && audioOK ? CORE_NEXT : CORE_STOCK;
+}         // seconds per segment after that
 // Debug switches: ?nohw turns the fast path off; ?wc forces it for any codec
 // WebCodecs can handle (used for testing on machines without HEVC hardware).
 const params = new URLSearchParams(location.search);
@@ -771,8 +783,8 @@ function streamPct(j) {
   return Math.max(0, Math.min(99, Math.round((done / j.duration) * 100)));
 }
 
-function makeEngine() {
-  const e = { ff: new FFmpeg(), seg: null, segT: 0, lastAdvance: performance.now(), job: null };
+function makeEngine(dir) {
+  const e = { ff: new FFmpeg(), core: dir, seg: null, segT: 0, lastAdvance: performance.now(), job: null };
   e.ff.on("log", ({ message }) => {
     const rd = /^\[jp-read\] (\d+) (\d+)(?: (\d+))?/.exec(message);
     if (message.startsWith("[jp-note]")) console.warn(message);
@@ -799,18 +811,19 @@ function makeEngine() {
     renderClips();
   });
   e.ready = e.ff.load({
-    coreURL: abs(CORE_DIR + "ffmpeg-core.js"),
-    wasmURL: abs(CORE_DIR + "ffmpeg-core.wasm"),
-    workerURL: abs(CORE_DIR + "ffmpeg-core.worker.js"),
+    coreURL: abs(dir + "ffmpeg-core.js"),
+    wasmURL: abs(dir + "ffmpeg-core.wasm"),
+    workerURL: abs(dir + "ffmpeg-core.worker.js"),
   });
   return e;
 }
 
-function initEngines(n = ENGINES) {
+function initEngines(n = ENGINES, dir = OLD_CORE ? CORE_STOCK : CORE_NEXT) {
   if (!isolated) return Promise.reject(new Error("not isolated"));
+  if (engines.length && engines[0].core !== dir) killEngines();   // switch build
   if (enginesReady && engines.length >= n) return enginesReady;
-  if (!engines.length) setEnv(`loading decoder (${NEW_CORE ? 7 : 32} MB, first time only)…`);
-  while (engines.length < n) engines.push(makeEngine());
+  if (!engines.length) setEnv(`loading decoder (${dir === CORE_NEXT ? 7 : 32} MB, first time only)…`);
+  while (engines.length < n) engines.push(makeEngine(dir));
   enginesReady = Promise.all(engines.map((e) => e.ready))
     .then(() => setEnv(""))
     .catch((e) => {
@@ -894,7 +907,8 @@ async function transcode(clip) {
   }
   const n = clip.safeMode || !clip.segs ? 1 : Math.min(ENGINES, clip.segs.length);
   const tLoad = performance.now();
-  await initEngines(n);
+  clip.core = coreFor(clip);
+  await initEngines(n, clip.core);
   clip.engineWait = clip.engineWait ?? (performance.now() - tLoad) / 1000;
   clip.queuedAt = clip.queuedAt ?? tLoad;
   const pool = engines.slice(0, n);
@@ -921,9 +935,13 @@ async function transcode(clip) {
   if (clip === activeClip) selectClip(clip);
 
   const inPath = "/input/" + clip.file.name;
+  // The first 32 MB was already read when the clip was opened: hand it over
+  // so the decoder doesn't wait ~2 s to read it again on slow-read laptops.
+  let head = null;
+  try { head = await takeHead(clip.file); } catch {}
   for (const e of pool) {
     try { await e.ff.createDir("/input"); } catch {}
-    await e.ff.mount("WORKERFS", { files: [clip.file] }, "/input");
+    await e.ff.mount("WORKERFS", { files: [clip.file], ...(head ? { jpHead: head } : {}) }, "/input");
   }
   try {
     if (clip.segs) {
@@ -1003,6 +1021,12 @@ async function transcode(clip) {
       notify("Multithreaded decode stalled on this machine — retrying in safe mode (slower, but reliable).", 8000);
     } else if (clip.status !== "cancelled") {
       clip.status = "failed";
+      if (clip.core === CORE_NEXT && !NEW_CORE && !clip.coreFailed && !clip.stalled) {
+        // The custom build couldn't handle this file: try the stock one.
+        clip.coreFailed = true;
+        clip.status = "queued";   // carries on from segments already prepared
+      }
+      if (clip.status === "failed") {
       const tail = logTail.join("\n");
       const memoryHit = /out of memory|abort|memory access|table index|null function/i.test(tail);
       const big = clip.file.size > 1_100_000_000; // ~1.1 GB+
@@ -1011,6 +1035,7 @@ async function transcode(clip) {
         : (memoryHit || big)
         ? "Too large for the browser's memory ceiling — very long / multi-GB clips can exceed it. Try a shorter section. Other clips are unaffected."
         : "Couldn't decode this file. It may use a codec the engine doesn't include.";
+      }
     }
   } finally {
     clearInterval(prepTimer);
@@ -1280,7 +1305,7 @@ if (params.has("diag")) {
       "browser:  " + (navigator.userAgent.match(/(Edg|Chrome)\/[\d.]+/g) || [navigator.userAgent]).join(" "),
       "gpu:      " + renderer,
       "threads:  " + cores + (isolated ? " (isolated)" : " (not isolated)"),
-      "engine:   " + (NEW_CORE ? "custom build (core-next)" : "stock ffmpeg.wasm 0.12"),
+      "engine:   " + (!engines.length ? "not loaded" : engines[0].core === CORE_NEXT ? "custom build (core-next)" : "stock ffmpeg.wasm 0.12"),
       ...(CPU_ONLY ? ["mode:     CPU only (?cpu)"] : []),
     ];
     if (c) {

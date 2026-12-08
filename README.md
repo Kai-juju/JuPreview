@@ -135,6 +135,11 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   first/last 2 MB once. Where the browser has no HEVC decoder at all, the
   native-player probe is skipped. `?diag&readtest` times reads at several
   sizes once a clip is prepared.
+- Alpha 1.5.5: the custom build (`vendor/core-next`) is the default for
+  HEVC/H.264 clips with AAC/PCM audio (what R5/FX5 cameras record); other
+  files, and any clip the custom build fails on, use the stock build.
+  `?oldcore` forces stock, `?newcore` forces custom. The first 32 MB read
+  when a clip is opened is handed to the decoder instead of read again.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
