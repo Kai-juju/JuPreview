@@ -11,9 +11,16 @@ machine; the site is just static files.
 
 - **Drop any clip** (or several — they queue). Normal files (8-bit H.264, or
   HEVC where the machine can decode it) play instantly, untouched.
-- **C-Log HEVC 4:2:2 10-bit** gets decoded in the browser by ffmpeg.wasm and
-  turned into a smooth 1080p H.264 proxy, with a progress % and speed readout
-  while it prepares. ProRes drops work through the same path (and prep faster).
+- **C-Log HEVC 4:2:2 10-bit, fast path (Alpha 1.3):** on computers whose
+  graphics chip can decode it (Intel Gen10+ in Chrome on Windows, Apple
+  Silicon Macs), the clip plays **instantly** at full resolution — JuPreview
+  reads the file straight off disk and hands it to the browser's WebCodecs
+  decoder. No preparation, instant scrubbing, LPCM audio included. The clip
+  shows an **instant** chip, and the build tag shows **HW ✓**.
+- **Fallback path:** everywhere else, ffmpeg.wasm decodes the clip on the CPU
+  in short segments (3 s, then 6 s each) that stream into the player, so the
+  picture appears after the first few seconds instead of after the whole
+  clip. ProRes drops work through the same path.
 - **LOG | 709 toggle** — the 709 view uses Canon's official
   CinemaGamut/C-Log3 → BT.709 WideDR cube (shipped in `luts/`), so what you
   see matches the grade you'd start from. If that file is ever missing, a
@@ -63,12 +70,19 @@ Notes:
 
 ## Honest performance expectations
 
-There is no hardware decoder anywhere for 4:2:2 10-bit HEVC, so prep speed is
-pure CPU. On a typical corporate laptop expect **prep time roughly 1–3× the
-clip length** (a 30 s B-roll ≈ 30–90 s). The speed readout during prep tells
-you exactly what that machine is doing. Seconds-long B-roll feels near
-instant; for long A-roll, start it and let it cook. Playback after prep is
-buttery — it's just a normal 1080p H.264 file at that point.
+**Fast path (HW ✓):** the GPU's video engine decodes 4:2:2 10-bit HEVC in
+real time, so clips play as soon as they're dropped. This needs Chrome (Edge
+only if the Microsoft *HEVC Video Extensions* are installed) and graphics
+acceleration switched on.
+
+**Fallback (HW ✗):** decoding is pure CPU. Expect **total prep time roughly
+1–3× the clip length**, but playback starts once the first 3 seconds are
+ready; if the decoder is slower than real time, playback pauses briefly at
+segment joins while it catches up. Lowering `PREVIEW_HEIGHT` barely helps:
+the 4K decode is over 90% of the work.
+
+Debug switches: add `?nohw` to the URL to force the fallback path, or `?wc`
+to push any WebCodecs-decodable file (e.g. H.264) through the fast path.
 
 Very long single takes (~15 min+) can run the browser out of memory during
 prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
@@ -76,8 +90,8 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 
 ## Tuning
 
-- `PREVIEW_HEIGHT` in `app.js` — `1080` by default; `720` preps meaningfully
-  faster on weak machines.
+- `PREVIEW_HEIGHT` in `app.js` — `720` by default (fallback path only).
+- `FIRST_SEGMENT` / `SEGMENT` in `app.js` — fallback segment lengths.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
@@ -85,7 +99,9 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
 
 ```
 index.html                 UI
-app.js                     all logic (player, engine, WebGL LUT pipeline)
+app.js                     app logic (clip queue, engine, WebGL LUT pipeline)
+mp4demux.js                reads the MP4/MOV index straight from disk
+hwplayer.js                fast path: WebCodecs decode + Web Audio LPCM playback
 coi-serviceworker.min.js   enables multithreading on GitHub Pages
 .nojekyll                  keeps GitHub Pages from mangling the site
 luts/                      Canon's official WideDR cube (the default 709 view)
