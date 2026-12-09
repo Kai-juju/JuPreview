@@ -110,11 +110,20 @@ const deleteDir = ({ path }) => {
  * SharedArrayBuffers; the decoder only waits if reading has fallen behind.
  * On a fast disk one helper reads whole blocks one at a time. On a slow
  * source (a network share, where one read stream crawls at a few MB/s) each
- * block is split into pieces that several helpers read at once, and the
- * decoder can start on a piece as soon as it has arrived. */
+ * block is split into pieces that several helpers read at once.
+ *
+ * Helpers read each piece as a stream (Blob.stream): on a network share that
+ * came in 3-4x faster than a plain read (FileReaderSync / arrayBuffer) of the
+ * same bytes. The decoder can use a piece's bytes as they arrive. */
 const BLOCK = 32 * 1024 * 1024;
 const KEEP = 5;            // finished blocks kept per file (block 0 = the index, always kept)
 const SLOW = 8000;         // bytes per ms (8 MB/s): below this a source counts as slow
+// Streamed reads time the first byte separately. A local disk can make every
+// read wait ~2 s for its first byte and then deliver at hundreds of MB/s; a
+// network share answers quickly but then trickles. Only the trickle is helped
+// by reading several pieces at once, so that's what is measured.
+const SLOW_FLOW = 40000;   // bytes per ms (40 MB/s) after the first byte
+const F = 4;               // Int32 slots per piece: status, ms, bytes in, ms to first byte
 self.__jpReads = 0;
 let hint = null;           // {s, e}: bytes the next decode needs, from the page
 const mounted = [];        // {st, file} of the mounted input
@@ -124,20 +133,57 @@ const inflight = [];       // [helper index, flag, slot] of pieces handed out
 const helperCode = `
 const r = new FileReaderSync();
 postMessage("ready");
-onmessage = ({ data: { file, start, end, sab, off, flag, i, sim } }) => {
+const queue = [];
+let busy = false;
+onmessage = ({ data }) => { queue.push(data); if (!busy) run(); };
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+async function run() {
+  busy = true;
+  while (queue.length) await one(queue.shift());
+  busy = false;
+}
+// One piece at a time per helper: stream it into the shared buffer and
+// publish how many bytes are in, so the decoder can start before the end.
+async function one({ file, start, end, sab, off, flag, i, sim, plain }) {
+  const f = new Int32Array(flag), s = ${F} * i, dst = new Uint8Array(sab, off, end - start);
   const t0 = performance.now();
-  let ok = 1;
-  try { new Uint8Array(sab, off, end - start).set(new Uint8Array(r.readAsArrayBuffer(file.slice(start, end)))); }
-  catch (e) { ok = 2; }
-  if (sim) {   // test switch ?slowread: behave like a slow source
-    const left = sim[0] + (end - start) / (sim[1] * 1000) - (performance.now() - t0);
-    if (left > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, left);
+  let ok = 1, have = 0;
+  try {
+    if (!plain && file.stream) {
+      const rd = file.slice(start, end).stream().getReader();
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        const n = Math.min(value.byteLength, dst.length - have);
+        if (sim) {   // test switch ?slowread: behave like a slow source
+          const due = t0 + sim[0] + (have + n) / (sim[1] * 1000) - performance.now();
+          if (due > 0) await sleep(due);
+        }
+        if (!have) f[s + 3] = Math.round(performance.now() - t0);
+        dst.set(n === value.byteLength ? value : value.subarray(0, n), have);
+        have += n;
+        Atomics.store(f, s + 2, have);
+        Atomics.notify(f, s + 2);
+      }
+      if (have !== dst.length) throw new Error("short read");
+    }
+    else {
+      dst.set(new Uint8Array(r.readAsArrayBuffer(file.slice(start, end))));
+      if (sim) {
+        const due = t0 + sim[0] + (end - start) / (sim[1] * 1000) - performance.now();
+        if (due > 0) await sleep(due);
+      }
+      have = end - start;
+      f[s + 3] = -1;   // first byte not measured
+    }
   }
-  const f = new Int32Array(flag);
-  f[2 * i + 1] = Math.round(performance.now() - t0);
-  Atomics.store(f, 2 * i, ok);
-  Atomics.notify(f, 2 * i);
-};`;
+  catch (e) { ok = 2; }
+  f[s + 1] = Math.round(performance.now() - t0);
+  Atomics.store(f, s + 2, have);
+  Atomics.store(f, s, ok);
+  Atomics.notify(f, s);
+  Atomics.notify(f, s + 2);
+}`;
 /* Start the helpers while this worker's event loop is free (at load): once
  * ffmpeg is running, this thread is blocked and a new worker couldn't start. */
 const startHelpers = async (n) => {
@@ -202,13 +248,13 @@ const request = (st, file, k, seed, now) => {
     if (n) {
         b.sab = new SharedArrayBuffer(end - start);
         b.data = new Uint8Array(b.sab);
-        b.flag = new Int32Array(new SharedArrayBuffer(8 * b.parts.length));
+        b.flag = new Int32Array(new SharedArrayBuffer(4 * F * b.parts.length));
         b.parts.forEach((p, i) => {
             if (p.ok)
                 return;
             const h = pickHelper(n);
-            inflight.push([h, b.flag, 2 * i]);
-            helpers[h].postMessage({ file, start: p.s, end: p.e, sab: b.sab, off: p.s - start, flag: b.flag.buffer, i, sim: st.sim });
+            inflight.push([h, b.flag, F * i]);
+            helpers[h].postMessage({ file, start: p.s, end: p.e, sab: b.sab, off: p.s - start, flag: b.flag.buffer, i, sim: st.sim, plain: st.plain });
         });
     }
     else
@@ -217,27 +263,42 @@ const request = (st, file, k, seed, now) => {
         b.data.set(seed);
     return b;
 };
-/* Wait for the piece of block b that holds `position`. */
+/* Wait until the piece of block b that holds `position` has that byte in.
+ * Returns how far the block's data is good from there (the piece's end once
+ * it is whole, else as many bytes as have arrived). */
 const ready = (st, b, file, position) => {
     const i = b.parts.findIndex((p) => position >= p.s && position < p.e);
     const p = b.parts[i];
     if (p.ok)
-        return p;
+        return p.e;
     const t0 = performance.now();
-    let readMs;
     if (b.flag && helpers && helpers.length) {
+        const f = b.flag, s = F * i, need = position - p.s;
         // Pieces queue behind others on a slow source, so allow a while;
         // if a helper never answers, stop using them and read directly.
-        if (Atomics.wait(b.flag, 2 * i, 0, 120000) === "timed-out") {
-            note("[jp-note] read-ahead helpers stopped answering, reading directly");
-            helpers = [];
+        for (;;) {
+            if (Atomics.load(f, s) !== 0)
+                break;
+            const have = Atomics.load(f, s + 2);
+            if (have > need) {
+                p.wait = (p.wait || 0) + performance.now() - t0;
+                return p.s + have;
+            }
+            if (Atomics.wait(f, s + 2, have, 120000) === "timed-out") {
+                note("[jp-note] read-ahead helpers stopped answering, reading directly");
+                helpers = [];
+                break;
+            }
         }
-        else if (Atomics.load(b.flag, 2 * i) === 1) {
-            readMs = b.flag[2 * i + 1];
+        if (Atomics.load(f, s) === 1)
             p.ok = true;
-        }
     }
-    if (!p.ok) {
+    let readMs, ttfb = -1;
+    if (p.ok) {
+        readMs = b.flag[F * i + 1];
+        ttfb = b.flag[F * i + 3];
+    }
+    else {
         b.data.set(new Uint8Array(syncReader.readAsArrayBuffer(file.slice(p.s, p.e))), p.s - b.start);
         readMs = Math.round(performance.now() - t0);
         p.ok = true;
@@ -245,14 +306,18 @@ const ready = (st, b, file, position) => {
     self.__jpReads++;
     // Report each read so the page's ?diag panel can show read speed and
     // how long the decoder actually sat waiting for it.
-    const bytes = p.e - p.s;
-    note(`[jp-read] ${bytes} ${readMs} ${Math.round(performance.now() - t0)}`);
-    // A whole block that came in slowly: read the rest in pieces, several at once.
-    if (st.mode === "auto" && bytes >= BLOCK / 2 && helpers && helpers.length > 1 && bytes / Math.max(readMs, 1) < SLOW) {
-        st.mode = "parts";
-        note(`[jp-mode] parts ${helpers.length} ${st.part} ${(bytes / 1000 / Math.max(readMs, 1)).toFixed(1)}`);
+    const bytes = p.e - p.s, waited = Math.round((p.wait || 0) + performance.now() - t0);
+    note(`[jp-read] ${bytes} ${readMs} ${waited} ${ttfb}`);
+    // A whole block that came in slowly: read the rest in pieces, several at
+    // once. Judge streamed reads by their pace after the first byte.
+    if (st.mode === "auto" && bytes >= BLOCK / 2 && helpers && helpers.length > 1) {
+        const flow = ttfb >= 0 ? bytes / Math.max(readMs - ttfb, 1) : bytes / Math.max(readMs, 1);
+        if (flow < (ttfb >= 0 ? SLOW_FLOW : SLOW)) {
+            st.mode = "parts";
+            note(`[jp-mode] parts ${helpers.length} ${st.part} ${(flow / 1000).toFixed(1)}`);
+        }
     }
-    return p;
+    return p.e;
 };
 /* Queue blocks from..from+count-1 that aren't read or being read yet. */
 const prefetch = (st, file, from, count) => {
@@ -261,7 +326,7 @@ const prefetch = (st, file, from, count) => {
             st.cache.set(j, request(st, file, j));
 };
 /* Every piece of b is in (or failed), so dropping it wastes no read. */
-const settled = (b) => b.parts.every((q, i) => q.ok || (b.flag && Atomics.load(b.flag, 2 * i) !== 0));
+const settled = (b) => b.parts.every((q, i) => q.ok || (b.flag && Atomics.load(b.flag, F * i) !== 0));
 const blockRead = (fs) => {
     if (fs.__jpBlocks)
         return;
@@ -276,7 +341,7 @@ const blockRead = (fs) => {
         let b = cache.get(k);
         if (!b)
             cache.set(k, b = request(st, file, k, null, true));
-        const p = ready(st, b, file, position);
+        const good = ready(st, b, file, position);
         b.used = ++st.tick;
         // Queue the next blocks so they are read while this one is decoded.
         // Each segment's decode starts by reading the index and the first
@@ -300,7 +365,7 @@ const blockRead = (fs) => {
                 break;
             cache.delete(old.k);
         }
-        const n = Math.min(length, p.e - position);
+        const n = Math.min(length, good - position);
         buffer.set(b.data.subarray(position - b.start, position - b.start + n), offset);
         stream.__jpEnd = position + n;
         return n;
@@ -327,7 +392,7 @@ const mount = ({ fsType, options, mountPoint }) => {
                 // Pieces only pay off with several helpers reading at once.
                 const many = helpers && helpers.length > 1;
                 const mode = many && (how.mode === "parts" || how.mode === "auto") ? how.mode : "big";
-                const st = node.__jp = { mode, part: how.part || 8 * 1024 * 1024, sim: how.sim || null, cache: new Map(), tick: 0 };
+                const st = node.__jp = { mode, part: how.part || 8 * 1024 * 1024, sim: how.sim || null, plain: !!how.plain, cache: new Map(), tick: 0 };
                 mounted.push({ st, file });
                 if (mode === "parts")
                     note(`[jp-mode] parts ${helpers ? helpers.length : 0} ${st.part}`);

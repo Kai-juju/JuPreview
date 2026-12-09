@@ -133,7 +133,7 @@
   #infoList .row span:last-child { text-align: right; }
   #info .tips { margin-top: auto; color: var(--d); line-height: 1.8; }
   #buildTag { color: var(--d); }
-  #diag { position: fixed; right: 20px; bottom: 20px; z-index: 90; background: var(--bg); border: 1px solid var(--b); padding: 10px 12px; font: 12px/1.5 var(--mono); letter-spacing: 0; text-transform: none; white-space: pre-wrap; max-width: min(640px, 92vw); overflow: auto; user-select: text; }
+  #diag { position: fixed; right: 20px; bottom: 20px; z-index: 90; background: var(--bg); border: 1px solid var(--b); padding: 10px 12px; font: 12px/1.5 var(--mono); letter-spacing: 0; text-transform: none; white-space: pre-wrap; max-width: min(640px, 92vw); max-height: calc(100vh - 140px); overflow: auto; user-select: text; }
 
   #notice {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 16px; z-index: 65;
@@ -198,7 +198,7 @@
     <div class="chipbox" id="chipHW">GPU decode <b class="inv">…</b></div>
     <div class="spacer"></div>
     <div class="dim">Files never leave this computer</div>
-    <div id="buildTag">Alpha 1.6.3</div>
+    <div id="buildTag">Alpha 1.6.4</div>
   </header>
 
   <main>

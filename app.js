@@ -157,26 +157,36 @@ const READ_SIM = (() => {
   return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3];
 })();
 setReadSim(READ_SIM);
+// ?plainread: helpers read pieces in one go (FileReaderSync, as up to 1.6.3)
+// instead of as a stream. For diagnosis only.
+const PLAIN_READ = new URLSearchParams(location.search).has("plainread");
 /* ?readtest: time reads of a dropped file at several sizes, to tell a fixed
  * per-read cost (antivirus/DLP hooks) from plain disk throughput, and one
  * read stream from several at once. Runs as soon as a clip is dropped,
  * before anything else reads it. */
 async function readTest(file, out = []) {
-  const time = async (label, start, len, parts = 1) => {
+  // Read the whole slice as a stream rather than in one go.
+  const streamed = async (blob) => {
+    const rd = blob.stream().getReader();
+    for (;;) if ((await rd.read()).done) return;
+  };
+  const time = async (label, start, len, parts = 1, stream = false) => {
     const t0 = performance.now();
     const step = Math.floor(len / parts);
-    await Promise.all(Array.from({ length: parts }, (_, i) => file.slice(start + i * step, start + (i + 1) * step).arrayBuffer()));
+    await Promise.all(Array.from({ length: parts }, (_, i) => { const b = file.slice(start + i * step, start + (i + 1) * step); return stream ? streamed(b) : b.arrayBuffer(); }));
     const ms = performance.now() - t0;
-    out.push(label.padEnd(12) + (ms / 1000).toFixed(2) + "s · " + (len / 1e6 / (ms / 1000)).toFixed(0) + " MB/s");
+    out.push(label.padEnd(17) + (ms / 1000).toFixed(2) + "s · " + (len / 1e6 / (ms / 1000)).toFixed(0) + " MB/s");
   };
   const MB = 1024 * 1024, size = file.size;
   let p = Math.min(size / 4, 64 * MB);   // past what the decoder has touched yet
   // One read at a time vs several pieces at once (what a slow source needs).
   // Each test reads a fresh part of the file, so nothing comes from a cache.
-  const tests = [["64 KB", 64 * 1024, 1], ["8 MB", 8 * MB, 1], ["32 MB", 32 * MB, 1], ["4 × 8 MB", 32 * MB, 4], ["8 × 8 MB", 64 * MB, 8]];
-  for (const [label, len, parts] of tests) {
+  // Streamed reads (what the decoder uses since 1.6.4) and plain ones.
+  const tests = [["64 KB", 64 * 1024, 1], ["32 MB", 32 * MB, 1], ["32 MB stream", 32 * MB, 1, true],
+    ["4 × 8 MB stream", 32 * MB, 4, true], ["8 × 8 MB stream", 64 * MB, 8, true], ["4 × 8 MB", 32 * MB, 4]];
+  for (const [label, len, parts, stream] of tests) {
     if (p + len > size) p = 0;
-    await time(label, p, len, parts);
+    await time(label, p, len, parts, stream);
     p += len;
   }
   return out;
@@ -897,9 +907,13 @@ function streamPct(j) {
 function makeEngine(dir) {
   const e = { ff: new FFmpeg(), core: dir, seg: null, segT: 0, lastAdvance: performance.now(), job: null };
   e.ff.on("log", ({ message }) => {
-    const rd = /^\[jp-read\] (\d+) (\d+)(?: (\d+))?/.exec(message);
+    const rd = /^\[jp-read\] (\d+) (\d+)(?: (\d+))?(?: (-?\d+))?/.exec(message);
     if (message.startsWith("[jp-note]")) console.warn(message);
-    if (rd) { readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); readStats.wait += +(rd[3] ?? rd[2]); return; }
+    if (rd) {
+      readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); readStats.wait += +(rd[3] ?? rd[2]);
+      if (rd[4] !== undefined && +rd[4] >= 0) { readStats.firstN = (readStats.firstN || 0) + 1; readStats.first = (readStats.first || 0) + +rd[4]; }
+      return;
+    }
     const md = /^\[jp-mode\] parts (\d+) (\d+)(?: ([\d.]+))?/.exec(message);
     if (md) { readStats.mode = `${md[1]} at once, ${(+md[2] / 1048576).toFixed(0)} MB pieces` + (md[3] ? ` (switched: a block came in at ${md[3]} MB/s)` : ""); return; }
     logTail.push(message);
@@ -1090,7 +1104,7 @@ async function transcode(clip) {
   const mode = READERS === 1 ? "big" : READERS > 1 || (head && head.slow) ? "parts" : "auto";
   readStats.mode = mode === "big" ? "whole 32 MB blocks, one at a time (?readers=1)" :
     mode === "auto" ? "whole 32 MB blocks, one at a time (pieces if reads turn out slow)" : readStats.mode;
-  const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM };
+  const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM, plain: PLAIN_READ };
   for (const e of pool) {
     try { await e.ff.createDir("/input"); } catch {}
     await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
@@ -1340,7 +1354,7 @@ els.clearBtn.addEventListener("click", async () => {
     forgetFile(old.file);
     const fresh = { id: nextId++, file: old.file, status: "probing", pct: 0, playUrl: null, blob: null, addedAt: performance.now() };
     clips[clips.indexOf(old)] = fresh;
-    Object.assign(readStats, { n: 0, bytes: 0, ms: 0, max: 0, wait: 0, mode: "" });
+    Object.assign(readStats, { n: 0, bytes: 0, ms: 0, max: 0, wait: 0, mode: "", firstN: 0, first: 0 });
     demuxReads.n = 0;
     demuxReads.ms = 0;
     selectClip(fresh);
@@ -1521,7 +1535,7 @@ if (params.has("diag")) {
       if (c.nativeCheck) lines.push("native:   " + c.nativeCheck);
       if (c.cached) lines.push("cache:    " + (c.cached === "loaded" ? "opened from saved preview" : "preview saved") + " (" + (c.cacheBytes / 1e6).toFixed(1) + " MB)");
       if (c.probeTime != null) lines.push("open:     index read in " + c.probeTime.toFixed(1) + "s (" + demuxReads.n + " reads so far, " + (demuxReads.ms / Math.max(1, demuxReads.n) / 1000).toFixed(1) + "s avg)");
-      if (c.headRead) { const h = c.headRead; lines.push("start:    " + (h.bytes / 1048576).toFixed(0) + " MB in " + (h.ms / 1000).toFixed(1) + "s · " + (h.rate / 1000).toFixed(1) + " MB/s" + (h.complete ? "" : " · stopped early, decoder reads the rest") + (h.slow ? " · slow source" : "")); }
+      if (c.headRead) { const h = c.headRead; lines.push("start:    " + (h.bytes / 1048576).toFixed(0) + " MB in " + (h.ms / 1000).toFixed(1) + "s · " + (h.rate / 1000).toFixed(1) + " MB/s" + (h.firstByte >= 0 ? " (first byte " + h.firstByte.toFixed(0) + " ms, then " + (h.flow / 1000).toFixed(1) + " MB/s)" : "") + (h.complete ? "" : " · stopped early, decoder reads the rest") + (h.slow ? " · slow source" : "")); }
       if (READ_TEST && c.readTest) lines.push("read test (size: time, speed):", ...c.readTest.map((l) => "  " + l), ...(c.readTestDone ? [] : ["  running… (the clip is checked after this)"]));
     }
     if (c && c.segs) {
@@ -1535,7 +1549,7 @@ if (params.has("diag")) {
         "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
         "  reading:       " + (readStats.mode || "-"),
-        "  disk reads:    " + readStats.n + (readStats.n ? " · " + (readStats.bytes / 1048576).toFixed(0) + " MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(1) + " MB/s per read" + (c.readyAt ? " · " + (readStats.bytes / 1e6 / c.readyAt).toFixed(1) + " MB/s overall" : "") : ""),
+        "  disk reads:    " + readStats.n + (readStats.n ? " · " + (readStats.bytes / 1048576).toFixed(0) + " MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max" + (readStats.firstN ? " (first byte " + (readStats.first / readStats.firstN).toFixed(0) + " ms)" : "") + " · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(1) + " MB/s per read" + (c.readyAt ? " · " + (readStats.bytes / 1e6 / c.readyAt).toFixed(1) + " MB/s overall" : "") : ""),
         "  decoder waited for disk: " + (readStats.wait / 1000).toFixed(1) + "s",
         "  segments (#, engine, length, mode, time, speed):",
         ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? (g.sl ? "lite/sl" : "lite") : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
