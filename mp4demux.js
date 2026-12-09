@@ -20,7 +20,10 @@ const fourcc = (dv, o) => td.decode(new Uint8Array(dv.buffer, dv.byteOffset + o,
  * network share) the decoder takes over before the 32 MB is in and reads the
  * rest several pieces at once; see takeHead. */
 const HEAD = 32 * 1024 * 1024, TAIL = 2 * 1024 * 1024;
-const SLOW = 8000;   // bytes per ms (8 MB/s): slower than this counts as a slow source
+// A slow source is one that trickles once it has started: local disks on
+// some laptops wait ~2 s for the first byte of every read, then deliver fast;
+// a network share starts quickly and then gives ~10 MB/s per read stream.
+const SLOW_FLOW = 40000;   // bytes per ms (40 MB/s) after the first byte
 const heads = new Map(), tails = new WeakMap();   // heads: a few most recent files only
 let readSim = null;  // test switch ?slowread=ms,MBps: make reads behave like a slow source
 export function setReadSim(sim) { readSim = sim; }
@@ -28,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function startHead(file) {
   const size = Math.min(file.size, HEAD);
   const h = { size, buf: new Uint8Array(size), have: 0, done: false, cancelled: false, reader: null,
-    t0: performance.now(), tFirst: 0, tEnd: 0, waiters: [] };
+    t0: performance.now(), tFirst: 0, firstBytes: 0, tEnd: 0, waiters: [] };
   const wake = () => { const w = h.waiters; h.waiters = []; for (const f of w) f(); };
   h.run = (async () => {
     try {
@@ -41,7 +44,7 @@ function startHead(file) {
           const due = h.t0 + readSim[0] + (h.have + n) / (readSim[1] * 1000);
           if (due > performance.now()) await sleep(due - performance.now());
         }
-        if (!h.tFirst) h.tFirst = performance.now();
+        if (!h.tFirst) { h.tFirst = performance.now(); h.firstBytes = n; }
         h.buf.set(n === value.byteLength ? value : value.subarray(0, n), h.have);
         h.have += n;
         wake();
@@ -70,16 +73,25 @@ export async function takeHead(file) {
   const h = heads.get(file);
   if (!h) return null;
   heads.delete(file);
+  // Pace after the first byte, in bytes per ms.
+  const flow = (now) => (h.have - h.firstBytes) / Math.max(1, now - h.tFirst);
+  let slow = false;
   while (!h.done) {
     const now = performance.now();
-    if (h.tFirst && now - h.tFirst > 250 && h.have / (now - h.tFirst) < SLOW) { cancelHead(h); break; }
+    if (h.tFirst && now - h.tFirst > 250 && flow(now) < SLOW_FLOW) {
+      slow = true;
+      // More than 1.5 s still to come at this pace: let the decoder read the rest, several pieces at once.
+      if ((h.size - h.have) / Math.max(flow(now), 1) > 1500) { cancelHead(h); break; }
+    }
     await Promise.race([h.run, sleep(50)]);
   }
   const end = h.done && !h.cancelled ? h.tEnd : performance.now();
   const rate = h.have / Math.max(1, end - h.t0);   // bytes per ms, first byte wait included
   const complete = h.have === h.size;
+  if (complete && h.tFirst && h.have - h.firstBytes >= 4 * 1024 * 1024) slow = flow(end) < SLOW_FLOW;
   return { data: complete ? h.buf.buffer : h.buf.slice(0, h.have).buffer, complete, bytes: h.have,
-    ms: end - h.t0, rate, slow: !complete || rate < SLOW };
+    ms: end - h.t0, rate, firstByte: h.tFirst ? h.tFirst - h.t0 : -1, flow: h.tFirst ? flow(end) : 0,
+    slow: !complete || slow };
 }
 /* Forget what was read from a file, so it is read again from scratch. */
 export function forgetFile(file) {
