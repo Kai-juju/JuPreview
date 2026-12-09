@@ -221,6 +221,16 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   how many reads wait for their first byte at once (the share: ~8); with
   `?slowread=1250,5.4,16.5,8` the simulation reproduces 1.6.5 being slower,
   and 4 MB or 16 MB pieces or 12 reads at once don't change the total.
+- Alpha 1.6.7: on Juju's laptop every read waits ~1.8 s for its first byte
+  even from its own disk (then 250-600 MB/s), so reading one 32 MB block at
+  a time gave only ~16 MB/s and the decoder waited 7.9 s of a 30 s run.
+  When the first read waits 300 ms or more, whole blocks are now read up to
+  4 at once and 4 blocks ahead. With `?engines=2` each decoder reads only its
+  own segment and the one it will likely do next, and the 8 file readers are
+  shared between the decoders. Simulated laptop disk
+  (`?slowread=1800,250`, 39.5 s clip): all ready 24.4 s instead of 29.6 s,
+  decoder wait 0 s instead of 6.0 s, identical output. Network-share and
+  fast-disk runs are unchanged. 1.6.6 stays at `v/1.6.6/`.
 - Archived builds for side-by-side tests live under `v/` (for example
   `v/1.6.2/`) and show their own version in the corner. Make one with
   `python3 tools/archive_build.py <commit> <version>`. Each keeps its own
