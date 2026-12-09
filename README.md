@@ -209,6 +209,15 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   frame (diagnosis); `?slowread=ms,MBps,capMBps` adds a shared cap to the
   simulation; `?readtest` adds 32 small reads at once. `?diag` shows how
   much was not read.
+- Alpha 1.6.6: 1.6.5 made the share slower (22.6 s clip: plays 93 s
+  instead of 44 s, all ready 93 s instead of 59 s). Skipping frames splits
+  the file into ~1 MB pieces, so it made 420 reads instead of 49, and on the
+  share every read waits ~2 s before its first byte with only about 8 of
+  those waits overlapping (first-byte average went from 2.2 s to 4.1 s).
+  Chrome opens the file again for every read, even for one `Blob` built from
+  several slices, so the gaps can't be joined into fewer reads. Skipping is
+  now off unless `?skip` is given; reading is the same as in 1.6.4. 1.6.5
+  stays at `v/1.6.5/`.
 - Archived builds for side-by-side tests live under `v/` (for example
   `v/1.6.2/`) and show their own version in the corner. Make one with
   `python3 tools/archive_build.py <commit> <version>`. Each keeps its own

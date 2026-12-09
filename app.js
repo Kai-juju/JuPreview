@@ -160,15 +160,18 @@ setReadSim(READ_SIM);
 // ?plainread: helpers read pieces in one go (FileReaderSync, as up to 1.6.3)
 // instead of as a stream. For diagnosis only.
 const PLAIN_READ = new URLSearchParams(location.search).has("plainread");
-// ?noskip: on a slow source, read every frame even in lite mode (diagnosis).
-const NO_SKIP = new URLSearchParams(location.search).has("noskip");
+/* ?skip (off by default since 1.6.6): on a slow source in lite mode, don't
+ * read the frames lite mode never decodes. It halves the bytes, but each gap
+ * costs one more read, and on the school share every read waits ~2 s for its
+ * first byte with only ~8 waiting at once: 1.6.5 did this by default and made
+ * 420 reads instead of 49, so a 22 s clip took 93 s instead of 59 s. */
+const SKIP = new URLSearchParams(location.search).has("skip");
 /* Frames lite mode never decodes: ones the file marks as not depended on
  * ('sdtp') that are also shown before a frame decoded earlier (B frames).
- * On a slow source these aren't read at all (half the bytes of an R5 clip).
  * Returns sorted [offset, size, ...], or null. */
 function skipList(clip) {
   const v = clip.info && clip.info.video;
-  if (NO_SKIP || !v || !v.disposable || !v.offset) return null;
+  if (!SKIP || !v || !v.disposable || !v.offset) return null;
   const out = [];
   let shown = -Infinity;
   for (let i = 0; i < v.count; i++) {
