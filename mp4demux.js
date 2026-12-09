@@ -13,30 +13,98 @@ const fourcc = (dv, o) => td.decode(new Uint8Array(dv.buffer, dv.byteOffset + o,
  * so the start of the file is read once as a whole 32 MB block (the index for
  * camera files, plus the first seconds of picture, which the CPU decoder is
  * handed instead of reading it again), and the last 2 MB once for files with
- * the index at the end. Small header reads are served from those. */
+ * the index at the end. Small header reads are served from those.
+ *
+ * The start is read as a stream, so the index (the first few hundred KB of a
+ * camera file) can be parsed as soon as it arrives. On a slow source (a
+ * network share) the decoder takes over before the 32 MB is in and reads the
+ * rest several pieces at once; see takeHead. */
 const HEAD = 32 * 1024 * 1024, TAIL = 2 * 1024 * 1024;
+const SLOW = 8000;   // bytes per ms (8 MB/s): slower than this counts as a slow source
 const heads = new Map(), tails = new WeakMap();   // heads: a few most recent files only
-export function takeHead(file) {
+let readSim = null;  // test switch ?slowread=ms,MBps: make reads behave like a slow source
+export function setReadSim(sim) { readSim = sim; }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function startHead(file) {
+  const size = Math.min(file.size, HEAD);
+  const h = { size, buf: new Uint8Array(size), have: 0, done: false, cancelled: false, reader: null,
+    t0: performance.now(), tFirst: 0, tEnd: 0, waiters: [] };
+  const wake = () => { const w = h.waiters; h.waiters = []; for (const f of w) f(); };
+  h.run = (async () => {
+    try {
+      const reader = h.reader = file.slice(0, size).stream().getReader();
+      while (!h.cancelled) {
+        const { done, value } = await reader.read();
+        if (done || h.cancelled) break;
+        const n = Math.min(value.byteLength, size - h.have);
+        if (readSim) {
+          const due = h.t0 + readSim[0] + (h.have + n) / (readSim[1] * 1000);
+          if (due > performance.now()) await sleep(due - performance.now());
+        }
+        if (!h.tFirst) h.tFirst = performance.now();
+        h.buf.set(n === value.byteLength ? value : value.subarray(0, n), h.have);
+        h.have += n;
+        wake();
+      }
+    } catch { /* unreadable: readers fall back to a direct read */ }
+    h.done = true;
+    h.tEnd = performance.now();
+    demuxReads.n++; demuxReads.ms += h.tEnd - h.t0;
+    wake();
+  })();
+  return h;
+}
+function cancelHead(h) {
+  h.cancelled = true;
+  try { if (h.reader) h.reader.cancel(); } catch {}
+}
+const until = (h, end) => new Promise((resolve) => {
+  const check = () => (h.have >= end || h.done ? resolve() : h.waiters.push(check));
+  check();
+});
+/* The start of the file, for the CPU decoder, and how fast it came in. If it
+ * is still arriving at a good pace, wait for the rest; on a slow source stop
+ * here and hand over what has arrived (the decoder reads the rest itself,
+ * several pieces at once). slow: the source reads slower than 8 MB/s. */
+export async function takeHead(file) {
   const h = heads.get(file);
+  if (!h) return null;
   heads.delete(file);
-  return h || null;
+  while (!h.done) {
+    const now = performance.now();
+    if (h.tFirst && now - h.tFirst > 250 && h.have / (now - h.tFirst) < SLOW) { cancelHead(h); break; }
+    await Promise.race([h.run, sleep(50)]);
+  }
+  const end = h.done && !h.cancelled ? h.tEnd : performance.now();
+  const rate = h.have / Math.max(1, end - h.t0);   // bytes per ms, first byte wait included
+  const complete = h.have === h.size;
+  return { data: complete ? h.buf.buffer : h.buf.slice(0, h.have).buffer, complete, bytes: h.have,
+    ms: end - h.t0, rate, slow: !complete || rate < SLOW };
+}
+/* Forget what was read from a file, so it is read again from scratch. */
+export function forgetFile(file) {
+  const h = heads.get(file);
+  if (h) cancelHead(h);
+  heads.delete(file);
+  tails.delete(file);
 }
 export const demuxReads = { n: 0, ms: 0 };
 async function rawRead(file, start, end) {
   const t0 = performance.now();
   const buf = await file.slice(start, end).arrayBuffer();
+  if (readSim) await sleep(readSim[0] + (end - start) / (readSim[1] * 1000) - (performance.now() - t0));
   demuxReads.n++; demuxReads.ms += performance.now() - t0;
   return buf;
 }
 async function readRange(file, start, len) {
   if (start + len <= HEAD) {
-    let head = heads.get(file);
-    if (!head) {
-      heads.set(file, head = rawRead(file, 0, Math.min(file.size, HEAD)));
-      for (const k of heads.keys()) if (heads.size > 3) heads.delete(k);   // cap memory
+    let h = heads.get(file);
+    if (!h) {
+      heads.set(file, h = startHead(file));
+      for (const [k, old] of heads) if (heads.size > 3) { cancelHead(old); heads.delete(k); }   // cap memory
     }
-    const buf = await head;
-    if (start + len <= buf.byteLength) return new DataView(buf, start, len);
+    await until(h, start + len);
+    if (start + len <= h.have) return new DataView(h.buf.buffer, start, len);
   }
   // Index at the end (re-wrapped files): read the last 2 MB once as well.
   const tailStart = Math.max(0, file.size - TAIL);

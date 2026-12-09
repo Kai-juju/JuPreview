@@ -59,7 +59,7 @@
   /* ── clip list ──────────────────────────── */
   #clips { border-right: 1px solid var(--b); display: flex; flex-direction: column; min-height: 0; padding: 14px; gap: 6px; }
   .bandhead { display: flex; align-items: center; justify-content: space-between; padding: 3px 6px; }
-  #addBtn { background: var(--bg); color: var(--b); padding: 2px 8px; text-shadow: none; }
+  #addBtn, #clearBtn { background: var(--bg); color: var(--b); padding: 2px 8px; text-shadow: none; }
   #clipList { overflow-y: auto; flex: 1; display: flex; flex-direction: column; }
   .clip { text-align: left; padding: 10px 8px; border-left: 3px solid transparent; display: flex; flex-direction: column; gap: 7px; }
   .clip.active { border-left-color: var(--b); }
@@ -198,7 +198,7 @@
     <div class="chipbox" id="chipHW">GPU decode <b class="inv">…</b></div>
     <div class="spacer"></div>
     <div class="dim">Files never leave this computer</div>
-    <div id="buildTag">Alpha 1.6.2</div>
+    <div id="buildTag">Alpha 1.6.3</div>
   </header>
 
   <main>
@@ -259,7 +259,7 @@
     </section>
 
     <aside id="info">
-      <div class="bandhead inv">Clip info</div>
+      <div class="bandhead inv"><span>Clip info</span><button id="clearBtn" title="Delete saved previews and prepare the selected clip again from the start, so it can be timed again">Clear cache</button></div>
       <div id="infoList"><div class="row"><span>No clip</span><span>—</span></div></div>
       <div class="tips">Flat and grey?<br>Press 709.<br>Stretched?<br>Press 1.5×.</div>
     </aside>
