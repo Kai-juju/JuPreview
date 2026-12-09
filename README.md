@@ -192,6 +192,23 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   it; `?readtest` compares plain and streamed reads; `?plainread` reads
   pieces in one go (diagnosis only). The diag panel no longer covers the
   Clear cache button on short windows.
+- Alpha 1.6.5: 1.6.4 halved the decoder's wait on the share but the total
+  stayed ~57 s for a 20 s clip: the browser pulls ~10 MB/s from the share
+  however it reads (one stream, or 8 at once), and these clips are ~20 MB/s.
+  Lite mode never decodes frames nothing depends on, and in R5 files those
+  are half the bytes (marked in the file's `sdtp` box; B frames and leading
+  frames, 8 of every 12). On a slow source they are no longer read: the
+  decoder is served a filler NAL unit (type 38) of the same size in their
+  place, which it ignores. Runs of skippable frames under 256 KB are read
+  anyway; the rest is read in pieces of up to 1 MB, up to 32 at once, so the
+  waits for each read's first byte overlap. If a segment runs at full frame
+  rate after all, the real frames are read before use. Output is
+  bit-identical. On a simulated share with the same limits (first byte
+  ~1.9 s, ~5 MB/s total for an 84 Mbps clip), a 39.5 s clip was ready in 52 s
+  instead of 93 s, first picture 11 s instead of 18 s. `?noskip` reads every
+  frame (diagnosis); `?slowread=ms,MBps,capMBps` adds a shared cap to the
+  simulation; `?readtest` adds 32 small reads at once. `?diag` shows how
+  much was not read.
 - Archived builds for side-by-side tests live under `v/` (for example
   `v/1.6.2/`) and show their own version in the corner. Make one with
   `python3 tools/archive_build.py <commit> <version>`. Each keeps its own

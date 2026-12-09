@@ -130,34 +130,60 @@ const mounted = [];        // {st, file} of the mounted input
 const aheadOf = (st) => (st.mode === "parts" ? 3 : 2);   // blocks read ahead of the decoder
 let helpers = null;        // started at load; [] = read directly
 const inflight = [];       // [helper index, flag, slot] of pieces handed out
+const simLoad = typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(4) : null;   // ?slowread: reads in progress
+/* Lite reads: lite mode decodes only frames that others depend on, so on a
+ * slow source the rest (half the bytes of a Canon R5 clip) isn't read. Gaps
+ * of disposable frames at least this big are skipped; ffmpeg is served a
+ * filler NAL unit in their place, which the decoder ignores. */
+const HOLE = 256 * 1024;
+const LITE_CONC = 4;       // small lite pieces each helper streams at once
+// Lite pieces are kept small and alike: reads at once share the line, so a
+// big piece among small ones would arrive last although it is needed first.
+const LITE_PART = 1024 * 1024;
+self.__jpSkipped = 0;
 const helperCode = `
 const r = new FileReaderSync();
 postMessage("ready");
 const queue = [];
-let busy = false;
-onmessage = ({ data }) => { queue.push(data); if (!busy) run(); };
-const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
-async function run() {
-  busy = true;
-  while (queue.length) await one(queue.shift());
-  busy = false;
+let active = 0;
+// Each piece says how many pieces this helper may stream at once: 1 for
+// big pieces, more for the many small ones of lite reads (see request).
+onmessage = ({ data }) => { queue.push(data); pump(); };
+function pump() {
+  while (queue.length && active < (queue[0].conc || 1)) {
+    active++;
+    one(queue.shift()).finally(() => { active--; pump(); });
+  }
 }
-// One piece at a time per helper: stream it into the shared buffer and
-// publish how many bytes are in, so the decoder can start before the end.
-async function one({ file, start, end, sab, off, flag, i, sim, plain }) {
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+// Stream a piece into the shared buffer and publish how many bytes are in,
+// so the decoder can start before the end.
+async function one({ file, start, end, sab, off, flag, i, sim, plain, simLoad }) {
   const f = new Int32Array(flag), s = ${F} * i, dst = new Uint8Array(sab, off, end - start);
   const t0 = performance.now();
   let ok = 1, have = 0;
   try {
     if (!plain && file.stream) {
       const rd = file.slice(start, end).stream().getReader();
+      // Test switch ?slowread=ms,MBps[,capMBps]: behave like a slow source,
+      // where all reads at once share capMBps.
+      const load = sim && simLoad ? new Int32Array(simLoad) : null;
+      let due = t0 + (sim ? sim[0] : 0), counted = false;
       for (;;) {
         const { done, value } = await rd.read();
         if (done) break;
         const n = Math.min(value.byteLength, dst.length - have);
-        if (sim) {   // test switch ?slowread: behave like a slow source
-          const due = t0 + sim[0] + (have + n) / (sim[1] * 1000) - performance.now();
-          if (due > 0) await sleep(due);
+        if (sim) {
+          if (load && !counted) {   // waiting for the first byte uses no bandwidth
+            const left = due - performance.now();
+            if (left > 0) await sleep(left);
+            Atomics.add(load, 0, 1);
+            counted = true;
+          }
+          const rate = Math.min(sim[1], sim[2] && load ? sim[2] / Math.max(1, Atomics.load(load, 0)) : Infinity);
+          due += n / (rate * 1000);
+          const left = due - performance.now();
+          if (left > 0) await sleep(left);
         }
         if (!have) f[s + 3] = Math.round(performance.now() - t0);
         dst.set(n === value.byteLength ? value : value.subarray(0, n), have);
@@ -165,6 +191,7 @@ async function one({ file, start, end, sab, off, flag, i, sim, plain }) {
         Atomics.store(f, s + 2, have);
         Atomics.notify(f, s + 2);
       }
+      if (counted) Atomics.sub(load, 0, 1);
       if (have !== dst.length) throw new Error("short read");
     }
     else {
@@ -223,6 +250,61 @@ const pickHelper = (n) => {
     return best;
 };
 const syncReader = new FileReaderSync();
+/* Hand piece i of block b to the least busy of the first n helpers. */
+const send = (st, file, b, i, n) => {
+    const p = b.parts[i], h = pickHelper(n);
+    inflight.push([h, b.flag, F * i]);
+    helpers[h].postMessage({ file, start: p.s, end: p.e, sab: b.sab, off: p.s - b.start, flag: b.flag.buffer, i,
+        sim: st.sim, simLoad, plain: st.plain, conc: b.conc });
+};
+/* Split [from, end) into ranges to read, [s, e, null], and holes of
+ * disposable frames, [s, e, [[offset, size], ...]]. skip: sorted
+ * [offset, size, offset, size, ...] of disposable frames. */
+const needed = (skip, from, end) => {
+    const out = [];
+    let pos = from, lo = 0, hi = skip.length / 2;
+    while (lo < hi) {   // first frame ending after `from`
+        const mid = (lo + hi) >> 1;
+        if (skip[2 * mid] + skip[2 * mid + 1] <= from)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (let j = lo; j < skip.length / 2 && skip[2 * j] < end;) {
+        // A run of disposable frames with nothing to read between them.
+        const hs = Math.max(from, skip[2 * j]), samples = [];
+        let he = hs;
+        while (j < skip.length / 2 && skip[2 * j] <= he && skip[2 * j] < end) {
+            samples.push([skip[2 * j], skip[2 * j + 1]]);
+            he = Math.min(end, Math.max(he, skip[2 * j] + skip[2 * j + 1]));
+            j++;
+        }
+        if (he - hs < HOLE)
+            continue;   // too small to be worth a separate read
+        if (hs > pos)
+            out.push([pos, hs, null]);
+        out.push([hs, he, samples]);
+        pos = he;
+    }
+    if (pos < end)
+        out.push([pos, end, null]);
+    return out;
+};
+/* Write filler over the disposable frames of a hole: each becomes one
+ * filler-data NAL unit (type 38) of the same size, which decoders ignore. */
+const fillHole = (b, p) => {
+    for (const [o, size] of p.hole) {
+        const lo = Math.max(o, p.s), hi = Math.min(o + size, p.e);
+        const d = b.data, base = b.start;
+        d.fill(0xff, lo - base, hi - base);
+        const head = [(size - 4) >>> 24, ((size - 4) >>> 16) & 255, ((size - 4) >>> 8) & 255, (size - 4) & 255, 0x4c, 0x01];
+        for (let q = 0; q < 6; q++)
+            if (o + q >= lo && o + q < hi)
+                d[o + q - base] = head[q];
+        if (o + size - 1 >= lo && o + size - 1 < hi)
+            d[o + size - 1 - base] = 0x80;
+    }
+};
 /* Block k as pieces. seed: bytes of block 0 the page already read.
  * now: the decoder needs it now (not read-ahead), so any idle helper takes
  * it rather than queueing it behind blocks read ahead (ffmpeg jumps to the
@@ -243,18 +325,25 @@ const request = (st, file, k, seed, now) => {
     }
     const n = Math.min(st.mode === "parts" || now ? Infinity : 1, helpers ? helpers.length : 0);
     const step = st.mode === "parts" ? st.part : BLOCK;
-    for (let s = from; s < end; s += step)
-        b.parts.push({ s, e: Math.min(end, s + step), ok: false });
+    // Lite reads: leave out runs of disposable frames (holes) and read the
+    // rest in pieces of up to `step`.
+    const lite = st.mode === "parts" && st.skip && hint && hint.lite && n > 1;
+    const wanted = lite ? needed(st.skip, from, end) : [[from, end, null]];
+    for (const [s0, e0, samples] of wanted) {
+        if (samples)
+            b.parts.push({ s: s0, e: e0, ok: false, hole: samples });
+        else
+            for (let s = s0, size = lite ? Math.min(step, LITE_PART) : step; s < e0; s += size)
+                b.parts.push({ s, e: Math.min(e0, s + size), ok: false });
+    }
+    b.conc = lite ? LITE_CONC : 1;
     if (n) {
         b.sab = new SharedArrayBuffer(end - start);
         b.data = new Uint8Array(b.sab);
         b.flag = new Int32Array(new SharedArrayBuffer(4 * F * b.parts.length));
         b.parts.forEach((p, i) => {
-            if (p.ok)
-                return;
-            const h = pickHelper(n);
-            inflight.push([h, b.flag, F * i]);
-            helpers[h].postMessage({ file, start: p.s, end: p.e, sab: b.sab, off: p.s - start, flag: b.flag.buffer, i, sim: st.sim, plain: st.plain });
+            if (!p.ok && !p.hole)
+                send(st, file, b, i, n);
         });
     }
     else
@@ -269,8 +358,31 @@ const request = (st, file, k, seed, now) => {
 const ready = (st, b, file, position) => {
     const i = b.parts.findIndex((p) => position >= p.s && position < p.e);
     const p = b.parts[i];
+    if (p.ok && p.filler && !(hint && hint.lite)) {
+        // A lite decode was served filler here; a full-rate decode needs the
+        // real frames, so read them now.
+        p.ok = false;
+        p.filler = false;
+        if (b.flag && helpers && helpers.length)
+            send(st, file, b, i, helpers.length);
+    }
     if (p.ok)
         return p.e;
+    if (p.hole) {
+        if (hint && hint.lite) {
+            // Lite decode: these frames are never decoded, so serve filler.
+            fillHole(b, p);
+            p.ok = true;
+            p.filler = true;
+            self.__jpSkipped += p.e - p.s;
+            note(`[jp-skip] ${p.e - p.s}`);
+            return p.e;
+        }
+        // Full frame rate after all: read the frames that were left out.
+        p.hole = null;
+        if (b.flag && helpers && helpers.length)
+            send(st, file, b, i, helpers.length);
+    }
     const t0 = performance.now();
     if (b.flag && helpers && helpers.length) {
         const f = b.flag, s = F * i, need = position - p.s;
@@ -326,7 +438,7 @@ const prefetch = (st, file, from, count) => {
             st.cache.set(j, request(st, file, j));
 };
 /* Every piece of b is in (or failed), so dropping it wastes no read. */
-const settled = (b) => b.parts.every((q, i) => q.ok || (b.flag && Atomics.load(b.flag, F * i) !== 0));
+const settled = (b) => b.parts.every((q, i) => q.ok || q.hole || (b.flag && Atomics.load(b.flag, F * i) !== 0));
 const blockRead = (fs) => {
     if (fs.__jpBlocks)
         return;
@@ -392,10 +504,14 @@ const mount = ({ fsType, options, mountPoint }) => {
                 // Pieces only pay off with several helpers reading at once.
                 const many = helpers && helpers.length > 1;
                 const mode = many && (how.mode === "parts" || how.mode === "auto") ? how.mode : "big";
-                const st = node.__jp = { mode, part: how.part || 8 * 1024 * 1024, sim: how.sim || null, plain: !!how.plain, cache: new Map(), tick: 0 };
+                const st = node.__jp = { mode, part: how.part || 8 * 1024 * 1024, sim: how.sim || null, plain: !!how.plain,
+                    skip: how.skip && how.skip.length ? how.skip : null, cache: new Map(), tick: 0 };
                 mounted.push({ st, file });
                 if (mode === "parts")
                     note(`[jp-mode] parts ${helpers ? helpers.length : 0} ${st.part}`);
+                // The first segment's mode, until the page sends its range.
+                if (!hint && how.lite)
+                    hint = { s: 0, e: 0, lite: true };
                 // Seed block 0 with the bytes the page already read.
                 if (head && options.files.length === 1 && head.byteLength <= Math.min(file.size, BLOCK))
                     st.cache.set(0, request(st, file, 0, new Uint8Array(head), true));
