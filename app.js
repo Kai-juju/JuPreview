@@ -896,6 +896,9 @@ function probeNative(file) {
 const ENGINES = Math.max(1, Math.min(4,
   +params.get("engines") || 1));
 const readStats = { n: 0, bytes: 0, ms: 0, max: 0, wait: 0 };   // CPU-path file reads, for ?diag
+// Say so in the corner, so a test run with ?engines=2 can't be mistaken for
+// a normal one.
+if (ENGINES > 1) els.buildTag.textContent += " · " + ENGINES + " decoders";
 let engines = [];          // { ff, ready, seg, segT, lastAdvance }
 let enginesReady = null;
 let currentJob = null;
