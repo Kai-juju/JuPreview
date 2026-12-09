@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JuPreview — footage preview</title>
+<script src="../../coi-serviceworker.min.js"></script>
+<style>
+  /* Amber phosphor palette, same values as JuMeter's panel. */
+  @font-face { font-family: "Silkscreen"; src: url("../../fonts/Silkscreen-Regular.woff2") format("woff2"); font-display: block; }
+  :root {
+    --b: #ffb020;           /* bright phosphor */
+    --d: #a8740f;           /* dim */
+    --f: #593d08;           /* faint */
+    --bg: #0b0906;          /* tube black */
+    --err: #ff5a4f;         /* problems stay red */
+    --glow: rgba(255,176,32,.45);
+    --px: "Silkscreen", ui-monospace, monospace;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+    --hatch: repeating-linear-gradient(-45deg, var(--b) 0 3px, transparent 3px 7px);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: #000; color: var(--b); padding: 10px;
+    font-family: var(--px); font-size: 13px; letter-spacing: .06em; text-transform: uppercase;
+    text-shadow: 0 0 6px var(--glow); overflow: hidden;
+  }
+  button { font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; background: none; border: none; cursor: pointer; text-shadow: inherit; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--b); outline-offset: 2px; }
+  .inv { background: var(--b); color: var(--bg); text-shadow: none; }
+
+  #app {
+    position: relative; height: 100%; display: grid; grid-template-rows: auto 1fr;
+    border: 1.5px solid var(--b); border-radius: 12px; background: var(--bg);
+    box-shadow: 0 0 18px var(--glow), inset 0 0 40px rgba(0,0,0,.6); overflow: hidden;
+  }
+  #app::after {   /* scan lines over the interface, never over the picture's colour maths */
+    content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 60;
+    background: repeating-linear-gradient(0deg, rgba(0,0,0,.28) 0 1px, transparent 1px 3px);
+  }
+
+  /* ── header chips ───────────────────────── */
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--b); }
+  .wordmark { font-size: 20px; margin-right: 12px; }
+  .wordmark span { padding: 0 6px; }
+  .chipbox { display: flex; align-items: center; gap: 6px; border: 1px solid var(--b); padding: 3px 3px 3px 8px; white-space: nowrap; }
+  .chipbox b { font-weight: normal; padding: 1px 6px; }
+  .chipbox.off { border-color: var(--d); color: var(--d); }
+  .chipbox.off b { background: transparent; color: var(--d); border: 1px solid var(--d); }
+  header .spacer { flex: 1; }
+  header .dim, .dim { color: var(--d); }
+
+  /* ── three columns ──────────────────────── */
+  main { display: grid; grid-template-columns: 300px minmax(0, 1fr) 250px; min-height: 0; }
+  @media (max-width: 1100px) { main { grid-template-columns: 260px minmax(0, 1fr); } #info { display: none; } }
+  @media (max-width: 760px) { main { grid-template-columns: 1fr; grid-template-rows: 170px 1fr; } }
+
+  /* ── clip list ──────────────────────────── */
+  #clips { border-right: 1px solid var(--b); display: flex; flex-direction: column; min-height: 0; padding: 14px; gap: 6px; }
+  .bandhead { display: flex; align-items: center; justify-content: space-between; padding: 3px 6px; }
+  #addBtn, #clearBtn { background: var(--bg); color: var(--b); padding: 2px 8px; text-shadow: none; }
+  #clipList { overflow-y: auto; flex: 1; display: flex; flex-direction: column; }
+  .clip { text-align: left; padding: 10px 8px; border-left: 3px solid transparent; display: flex; flex-direction: column; gap: 7px; }
+  .clip.active { border-left-color: var(--b); }
+  .clip:hover { background: rgba(255,176,32,.06); }
+  .clip .top { display: flex; justify-content: space-between; gap: 8px; }
+  .clip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
+  .chip { padding: 0 5px; border: 1px solid var(--b); white-space: nowrap; text-shadow: none; }
+  .chip.ok { background: var(--b); color: var(--bg); }
+  .chip.run { color: var(--b); }
+  .chip.wait { color: var(--d); border-color: var(--d); }
+  .chip.bad { background: var(--err); border-color: var(--err); color: var(--bg); }
+  .meter { position: relative; height: 14px; border: 1px solid var(--b); }
+  .meter i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--hatch); border-right: 2px solid var(--b); }
+  .meter span { position: absolute; right: 4px; top: 0; font-size: 10px; line-height: 12px; color: var(--d); background: var(--bg); padding-left: 4px; }
+  .clip.wait .meter, .clip.wait .meter i { border-color: var(--d); }
+  .clip.bad .meter { border-color: var(--err); }
+  .dropnote { margin-top: 8px; padding: 12px; border: 1px dashed var(--d); color: var(--d); text-align: center; line-height: 1.7; }
+
+  /* ── stage ──────────────────────────────── */
+  #stage { display: grid; grid-template-rows: 1fr auto auto; gap: 12px; padding: 16px; min-height: 0; min-width: 0; }
+  /* z-index lifts the picture above the interface scan lines */
+  #viewport { position: relative; z-index: 61; min-height: 0; border: 1px solid var(--b); background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  canvas, #fallbackVideo { max-width: 100%; max-height: 100%; display: block; }
+  #fallbackVideo { display: none; }
+  .tag { position: absolute; z-index: 5; padding: 2px 6px; border: 1px solid var(--b); background: var(--bg); max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: none; }
+  .tag.tl { top: 10px; left: 10px; } .tag.tr { top: 10px; right: 10px; }
+  .tag.bl { bottom: 10px; left: 10px; border: 0; background: none; color: var(--d); text-transform: none; }
+  .tag.br { bottom: 10px; right: 10px; }
+  .tag.inv { background: var(--b); color: var(--bg); text-shadow: none; }
+  body.has-clip .tag { display: block; }
+
+  #empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; }
+  #empty .frame { width: min(460px, 86%); aspect-ratio: 16/9; border: 1px dashed var(--d); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 20px; }
+  #empty h1 { font-size: 22px; font-weight: normal; }
+  #empty p { color: var(--d); line-height: 1.7; }
+
+  #prep { position: absolute; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: rgba(11,9,6,.88); z-index: 6; }
+  #prep .pct { font-size: 48px; }
+  #prep .what { color: var(--b); }
+  #prep .speed { color: var(--d); }
+  #prepBar { width: min(320px, 70%); }
+  #cancelBtn { margin-top: 6px; border: 1px solid var(--b); padding: 6px 14px; min-height: 36px; }
+  #cancelBtn:hover { background: var(--err); border-color: var(--err); color: var(--bg); text-shadow: none; }
+
+  #dropVeil { position: fixed; inset: 10px; border-radius: 12px; display: none; align-items: center; justify-content: center; background: rgba(11,9,6,.88); border: 2px dashed var(--b); z-index: 70; font-size: 22px; pointer-events: none; }
+  body.dragging #dropVeil { display: flex; }
+
+  /* ── scrub band + transport ─────────────── */
+  #band { display: none; align-items: stretch; height: 26px; border: 1px solid var(--b); }
+  #band .lbl { padding: 0 8px; display: flex; align-items: center; }
+  #bandTrack { position: relative; flex: 1; }
+  #bandFill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--hatch); border-right: 2px solid var(--b); }
+  #tc { position: absolute; top: 5px; left: 8px; white-space: nowrap; background: var(--bg); padding: 0 4px; pointer-events: none; }
+  #seek { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; margin: 0; }
+  #transport { display: none; flex-wrap: wrap; align-items: center; gap: 8px; }
+  body.has-clip #band, body.has-clip #transport { display: flex; }
+  .tbtn, #playBtn, #lutSwitch button { min-height: 40px; padding: 0 14px; border: 1px solid var(--b); }
+  #playBtn { min-width: 92px; }
+  .tbtn.on, #lutSwitch button.on, #playBtn { background: var(--b); color: var(--bg); text-shadow: none; }
+  .tbtn:hover:not(.on), #lutSwitch button:hover:not(.on) { background: rgba(255,176,32,.12); }
+  #lutSwitch { display: flex; }
+  #lutSwitch button + button { border-left: 0; }
+  #lutName { color: var(--d); max-width: 190px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: none; }
+  #transport .spacer { flex: 1; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+
+  /* ── clip info ──────────────────────────── */
+  #info { border-left: 1px solid var(--b); padding: 14px; display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+  #infoList .row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px dotted var(--f); }
+  #infoList .row span:first-child { color: var(--d); }
+  #infoList .row span:last-child { text-align: right; }
+  #info .tips { margin-top: auto; color: var(--d); line-height: 1.8; }
+  #buildTag { color: var(--d); }
+  #diag { position: fixed; right: 20px; bottom: 20px; z-index: 90; background: var(--bg); border: 1px solid var(--b); padding: 10px 12px; font: 12px/1.5 var(--mono); letter-spacing: 0; text-transform: none; white-space: pre-wrap; max-width: min(640px, 92vw); max-height: calc(100vh - 140px); overflow: auto; user-select: text; }
+
+  #notice {
+    position: absolute; left: 50%; transform: translateX(-50%); bottom: 16px; z-index: 65;
+    background: var(--bg); border: 1px solid var(--b); color: var(--b); box-shadow: 0 0 12px var(--glow);
+    padding: 10px 14px; font-family: var(--mono); font-size: 13px; letter-spacing: 0; text-transform: none;
+    line-height: 1.5; display: none; max-width: 84%; cursor: pointer;
+  }
+
+  /* ── load screen ────────────────────────── */
+  #splash { position: fixed; inset: 0; z-index: 100; background: #050403; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: opacity .5s; overflow: hidden; }
+  #splash.out { opacity: 0; pointer-events: none; }
+  #splash .rig { position: relative; width: 700px; height: 620px; transform-origin: center; }
+  #splash .scene { position: absolute; left: 0; top: 0; display: block; }
+  #splash .halo { position: absolute; left: 0; top: -60px; width: 700px; height: 520px; filter: blur(18px); background: radial-gradient(ellipse 46% 44% at 50% 48%, rgba(255,176,32,.30), rgba(255,140,20,.10) 55%, transparent 75%); }
+  #splash .streak { position: absolute; left: -200px; top: 188px; width: 1100px; height: 10px; filter: blur(3px); background: radial-gradient(ellipse 50% 50% at 50% 50%, rgba(255,200,110,.45), transparent 70%); }
+  #splash .glass { position: absolute; left: 170px; top: 70px; width: 360px; height: 245px; border-radius: 10px; }
+  #splash .glow { box-shadow: 0 0 30px 6px rgba(255,176,32,.55), 0 0 90px 20px rgba(255,150,20,.28); }
+  #splash .tube { overflow: hidden; background: #050403; }
+  #splash .face { position: absolute; inset: 0; padding: 18px 28px; display: flex; flex-direction: column; justify-content: center; gap: 16px; color: var(--bg); text-shadow: none;
+    background: radial-gradient(ellipse at 50% 45%, #ffd27a, #ffb020 60%, #e09a18); transform-origin: center; animation: poweron .7s ease-out both; }
+  #splash .face::after { content: ""; position: absolute; inset: 0; background: repeating-linear-gradient(0deg, rgba(11,9,6,.16) 0 2px, transparent 2px 5px); }
+  #splash .title { font-size: 32px; line-height: 1; }
+  #splash .title span { background: var(--bg); color: var(--b); padding: 0 6px; }
+  #splash .load { height: 16px; border: 2px solid var(--bg); position: relative; }
+  #splash .load i { position: absolute; left: 0; top: 0; bottom: 0; background: repeating-linear-gradient(-45deg, var(--bg) 0 4px, transparent 4px 9px); border-right: 3px solid var(--bg); animation: fill 1.4s .6s steps(20) both; }
+  #splash .tag2 { font-size: 16px; line-height: 1.5; }
+  #splash .cur { display: inline-block; width: 12px; height: 16px; margin-left: 8px; vertical-align: -2px; background: var(--bg); animation: blink .5s steps(1) infinite; }
+  #splash .lit { animation: lightup 1.2s linear both; }
+  #splash .foot { position: absolute; bottom: 40px; left: 0; right: 0; text-align: center; color: var(--d); font-size: 12px; }
+  #splash::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(0deg, rgba(0,0,0,.35) 0 1px, transparent 1px 3px); }
+  @keyframes poweron { 0% { opacity: 0; transform: scaleY(.02); } 35% { opacity: 1; transform: scaleY(.02); } 60% { transform: scaleY(1); } 100% { opacity: 1; } }
+  @keyframes lightup { 0%, 42% { opacity: 0; } 52% { opacity: .7; } 57% { opacity: .25; } 70%, 100% { opacity: 1; } }
+  @keyframes blink { 50% { opacity: 0; } }
+  @keyframes fill { from { width: 0; } to { width: 100%; } }
+  @media (max-height: 700px) { #splash .rig { transform: scale(.8); } }
+  @media (prefers-reduced-motion: reduce) { #splash * { animation-duration: .01s !important; animation-delay: 0s !important; } }
+</style>
+</head>
+<body>
+<div id="splash" role="presentation" hidden>
+  <div class="rig">
+    <div class="halo lit"></div>
+    <div class="streak lit"></div>
+    <img class="scene lit" src="splash-monitor.svg" width="700" height="620" alt="">
+    <div class="glass glow lit"></div>
+    <div class="glass tube">
+      <div class="face">
+        <div class="title">Ju<span>Preview</span></div>
+        <div class="load"><i></i></div>
+        <div class="tag2">Files never leave<br>this computer<span class="cur"></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="foot">Click to skip</div>
+</div>
+
+<div id="app">
+  <header>
+    <div class="wordmark">Ju<span class="inv">Preview</span></div>
+    <div class="chipbox" id="env">Engine <b class="inv">…</b></div>
+    <div class="chipbox" id="chipGL">Accel <b class="inv">…</b></div>
+    <div class="chipbox" id="chipHW">GPU decode <b class="inv">…</b></div>
+    <div class="spacer"></div>
+    <div class="dim">Files never leave this computer</div>
+    <div id="buildTag">Alpha 1.6.7</div>
+  </header>
+
+  <main>
+    <aside id="clips">
+      <div class="bandhead inv"><span id="clipCount">Clips</span><button id="addBtn" title="Add files">+ Add</button></div>
+      <div id="clipList"></div>
+      <div class="dropnote">Drop footage anywhere<br>MP4 · MOV · R5 C-Log3</div>
+    </aside>
+
+    <section id="stage">
+      <div id="viewport">
+        <canvas id="glCanvas"></canvas>
+        <video id="fallbackVideo" controls playsinline></video>
+        <div class="tag tl" id="tagMode">Log</div>
+        <div class="tag tr" id="tagFmt"></div>
+        <div class="tag bl" id="tagName"></div>
+        <div class="tag br inv" id="tagPath"></div>
+
+        <div id="empty">
+          <div class="frame">
+            <h1>Drop footage here</h1>
+            <p>Canon R5 C-Log3, ProRes or H.264.<br>It plays right here. Nothing uploads.</p>
+          </div>
+        </div>
+
+        <div id="prep">
+          <div class="pct" id="prepPct">0%</div>
+          <div class="meter" id="prepBar"><i id="prepFill" style="width:0%"></i></div>
+          <div class="what" id="prepWhat">Preparing preview…</div>
+          <div class="speed" id="prepSpeed"></div>
+          <button id="cancelBtn">Cancel</button>
+        </div>
+
+        <div id="notice"></div>
+      </div>
+
+      <div id="band">
+        <span class="lbl inv">TC</span>
+        <span id="bandTrack">
+          <span id="bandFill"></span>
+          <span id="tc">00:00:00 / 00:00:00</span>
+          <input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="Scrub">
+        </span>
+      </div>
+
+      <div id="transport">
+        <button id="playBtn" title="Play / pause (Space)">▶ Play</button>
+        <div id="lutSwitch" title="Viewing transform (L)">
+          <button id="lutLog" class="on">Log</button>
+          <button id="lut709">709</button>
+        </div>
+        <button class="tbtn" id="anaBtn" title="Anamorphic desqueeze (A)">1.5×</button>
+        <button class="tbtn" id="cubeBtn" title="Load a .cube LUT">.Cube</button>
+        <span id="lutName">built-in C-Log3/C.Gamut → 709</span>
+        <span class="spacer"></span>
+        <span class="dim">Space play · L 709 · A 1.5×</span>
+      </div>
+    </section>
+
+    <aside id="info">
+      <div class="bandhead inv"><span>Clip info</span><button id="clearBtn" title="Delete saved previews and prepare the selected clip again from the start, so it can be timed again">Clear cache</button></div>
+      <div id="infoList"><div class="row"><span>No clip</span><span>—</span></div></div>
+      <div class="tips">Flat and grey?<br>Press 709.<br>Stretched?<br>Press 1.5×.</div>
+    </aside>
+  </main>
+</div>
+
+<div id="dropVeil">Drop to add clips</div>
+
+<input type="file" id="fileInput" multiple accept="video/*,.mp4,.mov,.MP4,.MOV" hidden>
+<input type="file" id="cubeInput" accept=".cube,.CUBE" hidden>
+
+<script>
+  // Load screen: once per browser session, skippable, never blocks the app underneath.
+  (function () {
+    var s = document.getElementById("splash");
+    var seen = false;
+    try { seen = sessionStorage.getItem("jpSplash") === "1"; } catch (e) {}
+    if (seen) { s.remove(); return; }
+    s.hidden = false;
+    var done = false;
+    function out() {
+      if (done) return; done = true;
+      try { sessionStorage.setItem("jpSplash", "1"); } catch (e) {}
+      s.classList.add("out");
+      setTimeout(function () { s.remove(); }, 600);
+    }
+    s.addEventListener("click", out);
+    window.addEventListener("keydown", out, { once: true });
+    setTimeout(out, 2300);
+  })();
+</script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
