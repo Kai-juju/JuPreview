@@ -899,14 +899,6 @@ const readStats = { n: 0, bytes: 0, ms: 0, max: 0, wait: 0 };   // CPU-path file
 // Say so in the corner, so a test run with ?engines=2 can't be mistaken for
 // a normal one.
 if (ENGINES > 1) els.buildTag.textContent += " · " + ENGINES + " decoders";
-/* Two decoders by default (since 1.6.8) on machines with 12+ threads, for
- * clips on a fast disk. Lite mode keeps only about 8 threads busy (an R5 frame
- * is 8 slices), so a second decoder on the next segment uses the rest: on
- * Juju's 16-thread laptop a 22.6 s clip from the desktop played after 5.2 s
- * instead of 10 s. Not for slow sources (the network share): there reading is
- * the limit, and two decoders read ~25% more (blocks at segment edges twice).
- * ?engines=1 keeps one. */
-const AUTO_TWO = !params.has("engines") && !OLD_CORE && cores >= 12 && (navigator.deviceMemory || 8) >= 8;
 let engines = [];          // { ff, ready, seg, segT, lastAdvance }
 let enginesReady = null;
 let currentJob = null;
@@ -982,9 +974,7 @@ function makeEngine(dir) {
     workerURL: abs(dir + "ffmpeg-core.worker.js"),
     // Helper threads reading the file (one spare for jumps), shared out
     // between engines so a slow source isn't asked for more reads at once.
-    // The first engine gets the full set; extra engines only run on a fast
-    // disk (or in ?engines tests), where 4 each are plenty.
-    jpReaders: Math.max(2, ENGINES > 1 ? Math.floor((READERS || 8) / ENGINES) : engines.length ? Math.floor((READERS || 8) / 2) : READERS || 8),
+    jpReaders: Math.max(2, Math.floor((READERS || 8) / ENGINES)),
   });
   return e;
 }
@@ -1108,26 +1098,12 @@ async function transcode(clip) {
     clip.segDone = {};
     clip.segSpeed = {};
   }
-  let n = clip.safeMode || !clip.segs ? 1 : Math.min(ENGINES, clip.segs.length);
+  const n = clip.safeMode || !clip.segs ? 1 : Math.min(ENGINES, clip.segs.length);
   const tLoad = performance.now();
   clip.core = coreFor(clip);
   await initEngines(n, clip.core);
   clip.engineWait = clip.engineWait ?? (performance.now() - tLoad) / 1000;
   clip.queuedAt = clip.queuedAt ?? tLoad;
-  // The start of the file was read when the clip was opened: hand it over
-  // so the decoder doesn't wait ~2 s to read it again on slow-read laptops.
-  // How fast it came in decides how the rest is read, and whether a second
-  // decoder helps (see AUTO_TWO).
-  let head = null;
-  try { head = await takeHead(clip.file); } catch {}
-  if (head) clip.headRead = head;
-  if (AUTO_TWO && n === 1 && !clip.safeMode && clip.segs && clip.segs.length > 1 && head && !head.slow && READERS !== 1) {
-    n = 2;
-    // Don't hold up the first segment while the second engine loads: it
-    // joins when ready (see setup).
-    initEngines(n, clip.core).catch(() => {});
-  }
-  clip.engines = n;
   const pool = engines.slice(0, n);
   currentJob = clip;
   clip.status = "working";
@@ -1152,23 +1128,22 @@ async function transcode(clip) {
   if (clip === activeClip) selectClip(clip);
 
   const inPath = "/input/" + clip.file.name;
+  // The start of the file was read when the clip was opened: hand it over
+  // so the decoder doesn't wait ~2 s to read it again on slow-read laptops.
+  // How fast it came in decides how the rest is read.
+  let head = null;
+  try { head = await takeHead(clip.file); } catch {}
+  if (head) clip.headRead = head;
   const mode = READERS === 1 ? "big" : READERS > 1 || (head && head.slow) ? "parts" : "auto";
   readStats.mode = mode === "big" ? "whole 32 MB blocks, one at a time (?readers=1)" :
     mode === "auto" ? "whole 32 MB blocks, one at a time (pieces if reads turn out slow)" : readStats.mode;
   const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM, plain: PLAIN_READ,
     skip: skipList(clip), lite: !FULL_RATE && (clip.lite === undefined || clip.lite),
     lat: head ? head.firstByte : -1, multi: pool.length > 1 };
-  const setups = new Map();
-  const setup = (e) => {
-    if (!setups.has(e)) setups.set(e, (async () => {
-      await e.ready;
-      try { await e.ff.unmount("/input"); } catch {}   // left over if a clip was dropped mid-setup
-      try { await e.ff.createDir("/input"); } catch {}
-      await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
-    })());
-    return setups.get(e);
-  };
-  await setup(pool[0]);
+  for (const e of pool) {
+    try { await e.ff.createDir("/input"); } catch {}
+    await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
+  }
   try {
     if (clip.segs) {
       let next = clip.segData.length;
@@ -1188,7 +1163,6 @@ async function transcode(clip) {
         }
       };
       const work = async (e, slot) => {
-        try { await setup(e); } catch { return; }
         while (!clip.abort) {
           while (next < clip.segs.length && clip.segDone[next]) next++;
           if (next >= clip.segs.length) return;
@@ -1605,11 +1579,10 @@ if (params.has("diag")) {
     if (c && c.segs) {
       const v = glOK ? video : els.fallbackVideo;
       const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
-      const ne = c.engines || ENGINES;
-      const dec = c.safeMode ? 1 : (ne > 1 ? Math.max(2, Math.floor(cores / ne)) : Math.min(12, Math.max(4, cores)));
+      const dec = c.safeMode ? 1 : (engines.length > 1 ? Math.max(2, Math.floor(cores / engines.length)) : Math.min(12, Math.max(4, cores)));
       lines.push(
         "cpu detail:",
-        "  engines:       " + ne + " × " + dec + " decode threads" + (c.safeMode ? " (safe mode)" : "") + " · cores reported " + (navigator.hardwareConcurrency || "?") + (navigator.deviceMemory ? " · RAM ≥" + navigator.deviceMemory + " GB" : ""),
+        "  engines:       " + ENGINES + " × " + dec + " decode threads" + (c.safeMode ? " (safe mode)" : "") + " · cores reported " + (navigator.hardwareConcurrency || "?") + (navigator.deviceMemory ? " · RAM ≥" + navigator.deviceMemory + " GB" : ""),
         "  engine load:   " + (c.engineWait != null ? c.engineWait.toFixed(1) + "s" : "-") + "   first picture " + (c.firstPicture ? c.firstPicture.toFixed(1) + "s" : "-") + "   plays " + (c.playAt != null ? c.playAt.toFixed(1) + "s" : "-") + "   all ready " + (c.readyAt ? c.readyAt.toFixed(1) + "s" : "-"),
         "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
