@@ -64,8 +64,11 @@ const writeFile = ({ path, data }) => {
             hint = null;
         }
         for (const m of mounted)
-            if (hint)
+            if (hint) {
                 prefetch(m.st, m.file, Math.floor(hint.s / BLOCK), aheadOf(m.st) + 1);
+                if (m.st.multi && hint.ne > hint.ns)
+                    prefetch(m.st, m.file, Math.floor(hint.ns / BLOCK), Math.ceil(hint.ne / BLOCK) - Math.floor(hint.ns / BLOCK));
+            }
         return true;
     }
     ffmpeg.FS.writeFile(path, data);
@@ -127,7 +130,13 @@ const F = 4;               // Int32 slots per piece: status, ms, bytes in, ms to
 self.__jpReads = 0;
 let hint = null;           // {s, e}: bytes the next decode needs, from the page
 const mounted = [];        // {st, file} of the mounted input
-const aheadOf = (st) => (st.mode === "parts" ? 3 : 2);   // blocks read ahead of the decoder
+/* Some laptops wait ~1.8 s before every read's first byte even on their own
+ * disk (Juju's: then 250-600 MB/s), so one 32 MB block at a time comes in
+ * at only ~16 MB/s and the decoder waits. On such a source whole blocks are
+ * read several at once, so the waits overlap. */
+const LAT = 300;           // ms before the first byte that counts as such a source
+const LAT_READS = 4;       // blocks read at once there
+const aheadOf = (st) => (st.mode === "parts" ? 3 : st.lat ? LAT_READS : 2);   // blocks read ahead of the decoder
 let helpers = null;        // started at load; [] = read directly
 const inflight = [];       // [helper index, flag, slot] of pieces handed out
 const simLoad = typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(8) : null;   // ?slowread: reads moving data, reads waiting for their first byte
@@ -335,7 +344,7 @@ const request = (st, file, k, seed, now) => {
         b.parts.push({ s: start, e: start + seed.byteLength, ok: true });
         from = start + seed.byteLength;
     }
-    const n = Math.min(st.mode === "parts" || now ? Infinity : 1, helpers ? helpers.length : 0);
+    const n = Math.min(st.mode === "parts" || now ? Infinity : st.lat ? LAT_READS : 1, helpers ? helpers.length : 0);
     const step = st.mode === "parts" ? st.part : BLOCK;
     // Lite reads: leave out runs of disposable frames (holes) and read the
     // rest in pieces of up to `step`.
@@ -434,6 +443,10 @@ const ready = (st, b, file, position) => {
     note(`[jp-read] ${bytes} ${readMs} ${waited} ${ttfb}`);
     // A whole block that came in slowly: read the rest in pieces, several at
     // once. Judge streamed reads by their pace after the first byte.
+    if (st.mode === "auto" && !st.lat && ttfb >= LAT && helpers && helpers.length > 1) {
+        st.lat = true;
+        note(`[jp-mode] lat ${Math.min(LAT_READS, helpers.length)} ${ttfb}`);
+    }
     if (st.mode === "auto" && bytes >= BLOCK / 2 && helpers && helpers.length > 1) {
         const flow = ttfb >= 0 ? bytes / Math.max(readMs - ttfb, 1) : bytes / Math.max(readMs, 1);
         if (flow < (ttfb >= 0 ? SLOW_FLOW : SLOW)) {
@@ -444,10 +457,18 @@ const ready = (st, b, file, position) => {
     return p.e;
 };
 /* Queue blocks from..from+count-1 that aren't read or being read yet. */
+/* With several engines, the segment after this one goes to another engine,
+ * so each reads only its own segment's blocks and those of the one the page
+ * expects it to do next (hint.ns-hint.ne), not straight on. */
+const wanted = (st, j) => !st.multi || !hint || hint.e <= hint.s || j * BLOCK < hint.e ||
+    (hint.ne > hint.ns && j * BLOCK < hint.ne && (j + 1) * BLOCK > hint.ns);
 const prefetch = (st, file, from, count) => {
-    for (let j = from; j < from + count && j * BLOCK < file.size; j++)
+    for (let j = from; j < from + count && j * BLOCK < file.size; j++) {
+        if (!wanted(st, j))
+            break;
         if (!st.cache.has(j))
             st.cache.set(j, request(st, file, j));
+    }
 };
 /* Every piece of b is in (or failed), so dropping it wastes no read. */
 const settled = (b) => b.parts.every((q, i) => q.ok || q.hole || (b.flag && Atomics.load(b.flag, F * i) !== 0));
@@ -517,10 +538,13 @@ const mount = ({ fsType, options, mountPoint }) => {
                 const many = helpers && helpers.length > 1;
                 const mode = many && (how.mode === "parts" || how.mode === "auto") ? how.mode : "big";
                 const st = node.__jp = { mode, part: how.part || 8 * 1024 * 1024, sim: how.sim || null, plain: !!how.plain,
-                    skip: how.skip && how.skip.length ? how.skip : null, cache: new Map(), tick: 0 };
+                    skip: how.skip && how.skip.length ? how.skip : null, cache: new Map(), tick: 0,
+                    lat: mode === "auto" && how.lat >= LAT, multi: !!how.multi };
                 mounted.push({ st, file });
                 if (mode === "parts")
                     note(`[jp-mode] parts ${helpers ? helpers.length : 0} ${st.part}`);
+                if (st.lat)
+                    note(`[jp-mode] lat ${Math.min(LAT_READS, helpers.length)} ${Math.round(how.lat)}`);
                 // The first segment's mode, until the page sends its range.
                 if (!hint && how.lite)
                     hint = { s: 0, e: 0, lite: true };

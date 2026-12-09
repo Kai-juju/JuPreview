@@ -945,6 +945,8 @@ function makeEngine(dir) {
     if (sk) { readStats.skipped = (readStats.skipped || 0) + +sk[1]; return; }
     const md = /^\[jp-mode\] parts (\d+) (\d+)(?: ([\d.]+))?/.exec(message);
     if (md) { readStats.mode = `${md[1]} at once, ${(+md[2] / 1048576).toFixed(0)} MB pieces` + (md[3] ? ` (switched: a block came in at ${md[3]} MB/s)` : ""); return; }
+    const ml = /^\[jp-mode\] lat (\d+) (\d+)/.exec(message);
+    if (ml) { readStats.mode = `whole 32 MB blocks, ${ml[1]} at once (reads wait ${(+ml[2] / 1000).toFixed(1)}s to start)`; return; }
     logTail.push(message);
     if (logTail.length > 40) logTail.shift();
     const sp = message.match(/speed=\s*([\d.]+)x/);
@@ -970,7 +972,9 @@ function makeEngine(dir) {
     coreURL: abs(dir + "ffmpeg-core.js"),
     wasmURL: abs(dir + "ffmpeg-core.wasm"),
     workerURL: abs(dir + "ffmpeg-core.worker.js"),
-    jpReaders: Math.max(2, READERS || 8),   // helper threads reading the file (one spare for jumps)
+    // Helper threads reading the file (one spare for jumps), shared out
+    // between engines so a slow source isn't asked for more reads at once.
+    jpReaders: Math.max(2, Math.floor((READERS || 8) / ENGINES)),
   });
   return e;
 }
@@ -1134,7 +1138,8 @@ async function transcode(clip) {
   readStats.mode = mode === "big" ? "whole 32 MB blocks, one at a time (?readers=1)" :
     mode === "auto" ? "whole 32 MB blocks, one at a time (pieces if reads turn out slow)" : readStats.mode;
   const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM, plain: PLAIN_READ,
-    skip: skipList(clip), lite: !FULL_RATE && (clip.lite === undefined || clip.lite) };
+    skip: skipList(clip), lite: !FULL_RATE && (clip.lite === undefined || clip.lite),
+    lat: head ? head.firstByte : -1, multi: pool.length > 1 };
   for (const e of pool) {
     try { await e.ff.createDir("/input"); } catch {}
     await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
@@ -1169,8 +1174,11 @@ async function transcode(clip) {
           const t0 = performance.now();
           const out = `seg${i}.mp4`;
           // Tell the file readers which bytes this segment needs.
+          // With several engines, also the segment this engine will likely
+          // do next (the others take the ones in between).
           const range = segBytes(clip, seg);
-          if (range) try { await e.ff.writeFile("/.jp-hint", JSON.stringify({ ...range, lite: !!lite })); } catch {}
+          const then = n > 1 && clip.segs[i + n] ? segBytes(clip, clip.segs[i + n]) : null;
+          if (range) try { await e.ff.writeFile("/.jp-hint", JSON.stringify({ ...range, lite: !!lite, ...(then ? { ns: then.s, ne: then.e } : {}) })); } catch {}
           const ret = await e.ff.exec(encodeArgs(clip, inPath, out, seg, n, lite));
           (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sl: useSlices(clip, lite), sec: (performance.now() - t0) / 1000 });
           // Combined speed across engines decides the next segments' mode:
