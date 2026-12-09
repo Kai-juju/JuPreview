@@ -181,6 +181,12 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   button (Clip info) deletes saved previews and prepares the selected clip
   again from the start, to time it twice; Windows may still hold the file in
   memory, so a second run can read faster than the first.
+- Archived builds for side-by-side tests live under `v/` (for example
+  `v/1.6.2/`) and show their own version in the corner. Each keeps its own
+  page code and `vendor/ffmpeg`, and shares the fonts, LUTs, decoder builds
+  and service worker at the site root. Archived builds never reuse or save
+  prepared previews, so a clip prepared in the current build doesn't open
+  instantly there.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 
