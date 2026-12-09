@@ -153,13 +153,32 @@ const PART_MB = Math.max(1, Math.min(32, +new URLSearchParams(location.search).g
 const READ_SIM = (() => {
   const v = new URLSearchParams(location.search).get("slowread");
   if (v === null) return null;
-  const [ms, rate] = v.split(",").map(Number);
-  return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3];
+  const [ms, rate, cap] = v.split(",").map(Number);
+  return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3, cap > 0 ? cap : 0];
 })();
 setReadSim(READ_SIM);
 // ?plainread: helpers read pieces in one go (FileReaderSync, as up to 1.6.3)
 // instead of as a stream. For diagnosis only.
 const PLAIN_READ = new URLSearchParams(location.search).has("plainread");
+// ?noskip: on a slow source, read every frame even in lite mode (diagnosis).
+const NO_SKIP = new URLSearchParams(location.search).has("noskip");
+/* Frames lite mode never decodes: ones the file marks as not depended on
+ * ('sdtp') that are also shown before a frame decoded earlier (B frames).
+ * On a slow source these aren't read at all (half the bytes of an R5 clip).
+ * Returns sorted [offset, size, ...], or null. */
+function skipList(clip) {
+  const v = clip.info && clip.info.video;
+  if (NO_SKIP || !v || !v.disposable || !v.offset) return null;
+  const out = [];
+  let shown = -Infinity;
+  for (let i = 0; i < v.count; i++) {
+    if (v.disposable[i] && v.time[i] < shown && v.size[i] >= 16) out.push([v.offset[i], v.size[i]]);
+    shown = Math.max(shown, v.time[i]);
+  }
+  if (!out.length) return null;
+  out.sort((a, b) => a[0] - b[0]);
+  return Float64Array.from(out.flat());
+}
 /* ?readtest: time reads of a dropped file at several sizes, to tell a fixed
  * per-read cost (antivirus/DLP hooks) from plain disk throughput, and one
  * read stream from several at once. Runs as soon as a clip is dropped,
@@ -175,15 +194,17 @@ async function readTest(file, out = []) {
     const step = Math.floor(len / parts);
     await Promise.all(Array.from({ length: parts }, (_, i) => { const b = file.slice(start + i * step, start + (i + 1) * step); return stream ? streamed(b) : b.arrayBuffer(); }));
     const ms = performance.now() - t0;
-    out.push(label.padEnd(17) + (ms / 1000).toFixed(2) + "s · " + (len / 1e6 / (ms / 1000)).toFixed(0) + " MB/s");
+    out.push(label.padEnd(19) + (ms / 1000).toFixed(2) + "s · " + (len / 1e6 / (ms / 1000)).toFixed(0) + " MB/s");
   };
   const MB = 1024 * 1024, size = file.size;
   let p = Math.min(size / 4, 64 * MB);   // past what the decoder has touched yet
   // One read at a time vs several pieces at once (what a slow source needs).
   // Each test reads a fresh part of the file, so nothing comes from a cache.
   // Streamed reads (what the decoder uses since 1.6.4) and plain ones.
+  // Lite reads on a slow source are many small pieces at once: 32 × 0.5 MB.
   const tests = [["64 KB", 64 * 1024, 1], ["32 MB", 32 * MB, 1], ["32 MB stream", 32 * MB, 1, true],
-    ["4 × 8 MB stream", 32 * MB, 4, true], ["8 × 8 MB stream", 64 * MB, 8, true], ["4 × 8 MB", 32 * MB, 4]];
+    ["4 × 8 MB stream", 32 * MB, 4, true], ["8 × 4 MB stream", 32 * MB, 8, true], ["32 × 0.5 MB stream", 16 * MB, 32, true],
+    ["4 × 8 MB", 32 * MB, 4]];
   for (const [label, len, parts, stream] of tests) {
     if (p + len > size) p = 0;
     await time(label, p, len, parts, stream);
@@ -914,6 +935,8 @@ function makeEngine(dir) {
       if (rd[4] !== undefined && +rd[4] >= 0) { readStats.firstN = (readStats.firstN || 0) + 1; readStats.first = (readStats.first || 0) + +rd[4]; }
       return;
     }
+    const sk = /^\[jp-skip\] (\d+)/.exec(message);
+    if (sk) { readStats.skipped = (readStats.skipped || 0) + +sk[1]; return; }
     const md = /^\[jp-mode\] parts (\d+) (\d+)(?: ([\d.]+))?/.exec(message);
     if (md) { readStats.mode = `${md[1]} at once, ${(+md[2] / 1048576).toFixed(0)} MB pieces` + (md[3] ? ` (switched: a block came in at ${md[3]} MB/s)` : ""); return; }
     logTail.push(message);
@@ -1104,7 +1127,8 @@ async function transcode(clip) {
   const mode = READERS === 1 ? "big" : READERS > 1 || (head && head.slow) ? "parts" : "auto";
   readStats.mode = mode === "big" ? "whole 32 MB blocks, one at a time (?readers=1)" :
     mode === "auto" ? "whole 32 MB blocks, one at a time (pieces if reads turn out slow)" : readStats.mode;
-  const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM, plain: PLAIN_READ };
+  const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM, plain: PLAIN_READ,
+    skip: skipList(clip), lite: !FULL_RATE && (clip.lite === undefined || clip.lite) };
   for (const e of pool) {
     try { await e.ff.createDir("/input"); } catch {}
     await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
@@ -1140,7 +1164,7 @@ async function transcode(clip) {
           const out = `seg${i}.mp4`;
           // Tell the file readers which bytes this segment needs.
           const range = segBytes(clip, seg);
-          if (range) try { await e.ff.writeFile("/.jp-hint", JSON.stringify(range)); } catch {}
+          if (range) try { await e.ff.writeFile("/.jp-hint", JSON.stringify({ ...range, lite: !!lite })); } catch {}
           const ret = await e.ff.exec(encodeArgs(clip, inPath, out, seg, n, lite));
           (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sl: useSlices(clip, lite), sec: (performance.now() - t0) / 1000 });
           // Combined speed across engines decides the next segments' mode:
@@ -1354,7 +1378,7 @@ els.clearBtn.addEventListener("click", async () => {
     forgetFile(old.file);
     const fresh = { id: nextId++, file: old.file, status: "probing", pct: 0, playUrl: null, blob: null, addedAt: performance.now() };
     clips[clips.indexOf(old)] = fresh;
-    Object.assign(readStats, { n: 0, bytes: 0, ms: 0, max: 0, wait: 0, mode: "", firstN: 0, first: 0 });
+    Object.assign(readStats, { n: 0, bytes: 0, ms: 0, max: 0, wait: 0, mode: "", firstN: 0, first: 0, skipped: 0 });
     demuxReads.n = 0;
     demuxReads.ms = 0;
     selectClip(fresh);
@@ -1550,6 +1574,7 @@ if (params.has("diag")) {
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
         "  reading:       " + (readStats.mode || "-"),
         "  disk reads:    " + readStats.n + (readStats.n ? " · " + (readStats.bytes / 1048576).toFixed(0) + " MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max" + (readStats.firstN ? " (first byte " + (readStats.first / readStats.firstN).toFixed(0) + " ms)" : "") + " · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(1) + " MB/s per read" + (c.readyAt ? " · " + (readStats.bytes / 1e6 / c.readyAt).toFixed(1) + " MB/s overall" : "") : ""),
+        ...(readStats.skipped ? ["  not read:      " + (readStats.skipped / 1048576).toFixed(0) + " MB of frames lite mode skips"] : []),
         "  decoder waited for disk: " + (readStats.wait / 1000).toFixed(1) + "s",
         "  segments (#, engine, length, mode, time, speed):",
         ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? (g.sl ? "lite/sl" : "lite") : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),

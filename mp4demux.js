@@ -301,6 +301,15 @@ function parseVideoTrack(dv, stbl, timescale, entryBox) {
     for (let i = 0; i < n; i++) { const k = dv.getUint32(stss.body + 8 + i * 4) - 1; if (k < count) key[k] = 1; }
   } else key.fill(1);
 
+  // Frames no other frame depends on ('sdtp', which Canon cameras write):
+  // lite mode never decodes them, so on a slow source they needn't be read.
+  let disposable = null;
+  const sdtp = child(dv, stbl, "sdtp");
+  if (sdtp && sdtp.end - sdtp.body - 4 >= count) {
+    disposable = new Uint8Array(count);
+    for (let i = 0; i < count; i++) disposable[i] = ((dv.getUint8(sdtp.body + 4 + i) >> 2) & 3) === 2 ? 1 : 0;
+  }
+
   // Normalise to microseconds, first presented frame at 0.
   let minCts = Infinity;
   for (let i = 0; i < count; i++) minCts = Math.min(minCts, cts[i]);
@@ -309,7 +318,7 @@ function parseVideoTrack(dv, stbl, timescale, entryBox) {
   for (let i = 0; i < count; i++) { time[i] = (cts[i] - minCts) * us; durUs[i] = dur[i] * us; }
 
   return {
-    ...cfg, description, width, height, count, size, offset, time, dur: durUs, key,
+    ...cfg, description, width, height, count, size, offset, time, dur: durUs, key, disposable,
     duration: (t * us),
   };
 }
