@@ -153,8 +153,8 @@ const PART_MB = Math.max(1, Math.min(32, +new URLSearchParams(location.search).g
 const READ_SIM = (() => {
   const v = new URLSearchParams(location.search).get("slowread");
   if (v === null) return null;
-  const [ms, rate, cap] = v.split(",").map(Number);
-  return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3, cap > 0 ? cap : 0];
+  const [ms, rate, cap, waits] = v.split(",").map(Number);
+  return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3, cap > 0 ? cap : 0, waits > 0 ? waits : 0];
 })();
 setReadSim(READ_SIM);
 // ?plainread: helpers read pieces in one go (FileReaderSync, as up to 1.6.3)
