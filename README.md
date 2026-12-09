@@ -217,7 +217,10 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   Chrome opens the file again for every read, even for one `Blob` built from
   several slices, so the gaps can't be joined into fewer reads. Skipping is
   now off unless `?skip` is given; reading is the same as in 1.6.4. 1.6.5
-  stays at `v/1.6.5/`.
+  stays at `v/1.6.5/`. `?slowread=ms,MBps,capMBps,waits` now also limits
+  how many reads wait for their first byte at once (the share: ~8); with
+  `?slowread=1250,5.4,16.5,8` the simulation reproduces 1.6.5 being slower,
+  and 4 MB or 16 MB pieces or 12 reads at once don't change the total.
 - Archived builds for side-by-side tests live under `v/` (for example
   `v/1.6.2/`) and show their own version in the corner. Make one with
   `python3 tools/archive_build.py <commit> <version>`. Each keeps its own

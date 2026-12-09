@@ -130,7 +130,7 @@ const mounted = [];        // {st, file} of the mounted input
 const aheadOf = (st) => (st.mode === "parts" ? 3 : 2);   // blocks read ahead of the decoder
 let helpers = null;        // started at load; [] = read directly
 const inflight = [];       // [helper index, flag, slot] of pieces handed out
-const simLoad = typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(4) : null;   // ?slowread: reads in progress
+const simLoad = typeof SharedArrayBuffer !== "undefined" ? new SharedArrayBuffer(8) : null;   // ?slowread: reads moving data, reads waiting for their first byte
 /* Lite reads: lite mode decodes only frames that others depend on, so on a
  * slow source the rest (half the bytes of a Canon R5 clip) isn't read. Gaps
  * of disposable frames at least this big are skipped; ffmpeg is served a
@@ -165,8 +165,10 @@ async function one({ file, start, end, sab, off, flag, i, sim, plain, simLoad })
   try {
     if (!plain && file.stream) {
       const rd = file.slice(start, end).stream().getReader();
-      // Test switch ?slowread=ms,MBps[,capMBps]: behave like a slow source,
-      // where all reads at once share capMBps.
+      // Test switch ?slowread=ms,MBps[,capMBps[,waits]]: behave like a slow
+      // source, where all reads at once share capMBps and only that many
+      // reads can wait for their first byte at the same time (the school
+      // share: ~8; others queue behind them).
       const load = sim && simLoad ? new Int32Array(simLoad) : null;
       let due = t0 + (sim ? sim[0] : 0), counted = false;
       for (;;) {
@@ -175,6 +177,16 @@ async function one({ file, start, end, sab, off, flag, i, sim, plain, simLoad })
         const n = Math.min(value.byteLength, dst.length - have);
         if (sim) {
           if (load && !counted) {   // waiting for the first byte uses no bandwidth
+            if (sim[3]) {
+              for (;;) {
+                const w = Atomics.load(load, 1);
+                if (w < sim[3] && Atomics.compareExchange(load, 1, w, w + 1) === w) break;
+                await sleep(10);
+              }
+              await sleep(sim[0]);
+              Atomics.sub(load, 1, 1);
+              due = performance.now();
+            }
             const left = due - performance.now();
             if (left > 0) await sleep(left);
             Atomics.add(load, 0, 1);
