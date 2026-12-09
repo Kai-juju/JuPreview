@@ -231,17 +231,13 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   (`?slowread=1800,250`, 39.5 s clip): all ready 24.4 s instead of 29.6 s,
   decoder wait 0 s instead of 6.0 s, identical output. Network-share and
   fast-disk runs are unchanged. 1.6.6 stays at `v/1.6.6/`.
-- Alpha 1.6.8: two decoders by default on machines with 12 or more threads
-  (and 8 GB+), for clips on a fast disk. Lite mode keeps only about 8
-  threads busy, because an R5 frame is 8 slices, so a second decoder works
-  on the next segment with the rest. Juju's 16-thread laptop, 22.6 s clip
-  from the desktop, 1.6.7: plays after 10.0 s with one decoder, 5.2 s with
-  two (all ready ~16 s either way). Clips from a slow source (the network
-  share) keep one decoder: reading is the limit there, and two decoders
-  read ~25% more because blocks at segment edges are read by both. The
-  second decoder loads alongside the first segment instead of delaying it.
-  `?engines=1` keeps one decoder; `?engines=N` still forces N. 1.6.7 stays
-  at `v/1.6.7/`.
+- Alpha 1.6.8 (withdrawn): made two decoders the default on 12+ thread
+  machines for clips on a fast disk. On Juju's laptop, a 22.6 s clip from
+  the desktop played at 4.8 s and was all ready at 13.6 s with 1.6.7's one
+  decoder, against 5.3 s and 16.7 s with two. Once reads stopped holding it
+  up, one decoder ran ~2x real time in lite, so a second one only read more
+  and competed for the CPU. The live build is 1.6.7 again; `?engines=2`
+  still works for tests.
 - Archived builds for side-by-side tests live under `v/` (for example
   `v/1.6.2/`) and show their own version in the corner. Make one with
   `python3 tools/archive_build.py <commit> <version>`. Each keeps its own
