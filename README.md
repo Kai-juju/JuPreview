@@ -134,7 +134,7 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   next two blocks while the current one decodes. Opening a clip reads the
   first/last 2 MB once. Where the browser has no HEVC decoder at all, the
   native-player probe is skipped. `?diag&readtest` times reads at several
-  sizes once a clip is prepared.
+  sizes (since 1.6.3, as soon as a clip is dropped).
 - Alpha 1.5.5: the custom build (`vendor/core-next`) is the default for
   HEVC/H.264 clips with AAC/PCM audio (what R5/FX5 cameras record); other
   files, and any clip the custom build fails on, use the stock build.
@@ -162,6 +162,25 @@ prep. If that bites, trim the clip, or drop `PREVIEW_HEIGHT` (top of
   file name, size and modified date; opening the same clip again is instant.
   `?nocache` turns that off. `?diag` shows when the preview starts playing
   and whether it came from the cache.
+- Alpha 1.6.3: clips on a network share. A File Explorer copy from the
+  server ran at 15-20 MB/s, but the browser reading one piece at a time got
+  ~3 MB/s, so a 20 s clip took 160 s. When the start of the file comes in
+  slower than 8 MB/s (or a whole block does), the decoder reads 8 MB pieces,
+  8 at once, and starts on each piece as soon as it arrives. On a simulated
+  3 MB/s-per-read share, a 39.5 s R5 clip played after 7 s and was ready in
+  27 s (one read at a time: 104 s / 142 s). Fast disks keep whole 32 MB
+  blocks one at a time (output and timing unchanged). Before each segment,
+  the page tells the readers which bytes it needs (from the clip's index), so
+  they fetch those first instead of the blocks after the file's start, which
+  every segment re-reads for its header. The start of the file is read as a
+  stream, so the index is parsed as soon as it arrives. Switches:
+  `?readers=1` one read at a time, `?readers=N` (2-16) always N pieces at
+  once, `?part=MB` piece size, `?slowread=ms,MBps` makes every read behave
+  like a slow source (testing). `?readtest` now runs as soon as a clip is
+  dropped and compares one read with 4 and 8 at once. The **Clear cache**
+  button (Clip info) deletes saved previews and prepares the selected clip
+  again from the start, to time it twice; Windows may still hold the file in
+  memory, so a second run can read faster than the first.
 - Proxy quality lives in the ffmpeg args in `app.js` (`-crf 24`,
   `ultrafast`). Lower CRF = nicer, slower.
 

@@ -16,13 +16,13 @@
  */
 
 import { FFmpeg } from "./vendor/ffmpeg/index.js";
-import { demux, demuxReads, takeHead } from "./mp4demux.js";
+import { demux, demuxReads, takeHead, forgetFile, setReadSim } from "./mp4demux.js";
 import { HwPlayer, decoderConfig } from "./hwplayer.js";
 
 /* ── DOM ─────────────────────────────────────────────── */
 const $ = (id) => document.getElementById(id);
 const els = {
-  env: $("env"), clipList: $("clipList"), addBtn: $("addBtn"),
+  env: $("env"), clipList: $("clipList"), addBtn: $("addBtn"), clearBtn: $("clearBtn"),
   fileInput: $("fileInput"), cubeInput: $("cubeInput"),
   empty: $("empty"), prep: $("prep"), prepPct: $("prepPct"),
   prepWhat: $("prepWhat"), prepSpeed: $("prepSpeed"), cancelBtn: $("cancelBtn"),
@@ -97,12 +97,13 @@ async function cacheLoad(clip) {
       duration: e.duration || clip.duration, status: "ready", pct: 100, cached: "loaded", cacheBytes: buf.length });
     e.usedAt = Date.now();
     await cacheWriteFile(dir, "index.json", JSON.stringify(index));
+    forgetFile(clip.file);   // the file itself isn't needed: stop reading its start
     return true;
   } catch { return false; }
 }
 async function cacheSave(clip) {
   const dir = await cacheDir;
-  if (!dir || !clip.segs || !clip.segData || clip.segData.length !== clip.segs.length) return;
+  if (!dir || !clips.includes(clip) || !clip.segs || !clip.segData || clip.segData.length !== clip.segs.length) return;
   const key = cacheKey(clip.file);
   try {
     const sizes = clip.segData.map((d) => d.length);
@@ -125,14 +126,42 @@ async function cacheSave(clip) {
     clip.cacheBytes = bytes;
   } catch { /* storage full or blocked: just don't cache */ }
 }
+/* Delete every saved preview (also under ?nocache). Returns the bytes freed. */
+async function cacheClear() {
+  let bytes = 0;
+  try {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("jp-cache", { create: true });
+    bytes = Object.values(await cacheIndex(dir)).reduce((a, e) => a + (e.bytes || 0), 0);
+    const names = [];
+    for await (const name of dir.keys()) names.push(name);
+    for (const name of names) { try { await dir.removeEntry(name); } catch {} }
+  } catch { /* no private storage in this browser */ }
+  return bytes;
+}
 // ?cpu skips the browser's own player and the GPU path, so a laptop that can
 // decode the footage itself behaves like one that can't (for testing).
 const CPU_ONLY = new URLSearchParams(location.search).has("cpu");
 const READ_TEST = new URLSearchParams(location.search).has("readtest");
+/* Reading the file on the CPU path: whole 32 MB blocks one at a time on a fast
+ * disk; on a slow source (a network share reads ~3 MB/s per stream even when
+ * the network itself does 20 MB/s) 8 MB pieces, several read at once.
+ * ?readers=1 keeps one read at a time, ?readers=N (2-16) always reads N
+ * pieces at once, ?part=MB sets the piece size, ?slowread=ms,MBps makes every
+ * read behave like a slow source (for testing). */
+const READERS = Math.max(0, Math.min(16, Math.floor(+new URLSearchParams(location.search).get("readers") || 0)));
+const PART_MB = Math.max(1, Math.min(32, +new URLSearchParams(location.search).get("part") || 8));
+const READ_SIM = (() => {
+  const v = new URLSearchParams(location.search).get("slowread");
+  if (v === null) return null;
+  const [ms, rate] = v.split(",").map(Number);
+  return [ms >= 0 ? ms : 0, rate > 0 ? rate : 3];
+})();
+setReadSim(READ_SIM);
 /* ?readtest: time reads of a dropped file at several sizes, to tell a fixed
- * per-read cost (antivirus/DLP hooks) from plain disk throughput. */
-async function readTest(file) {
-  const out = [];
+ * per-read cost (antivirus/DLP hooks) from plain disk throughput, and one
+ * read stream from several at once. Runs as soon as a clip is dropped,
+ * before anything else reads it. */
+async function readTest(file, out = []) {
   const time = async (label, start, len, parts = 1) => {
     const t0 = performance.now();
     const step = Math.floor(len / parts);
@@ -142,7 +171,9 @@ async function readTest(file) {
   };
   const MB = 1024 * 1024, size = file.size;
   let p = Math.min(size / 4, 64 * MB);   // past what the decoder has touched yet
-  const tests = [["64 KB", 64 * 1024, 1], ["1 MB", MB, 1], ["8 MB", 8 * MB, 1], ["32 MB", 32 * MB, 1], ["64 MB", 64 * MB, 1], ["4 × 8 MB", 32 * MB, 4], ["4 × 16 MB", 64 * MB, 4]];
+  // One read at a time vs several pieces at once (what a slow source needs).
+  // Each test reads a fresh part of the file, so nothing comes from a cache.
+  const tests = [["64 KB", 64 * 1024, 1], ["8 MB", 8 * MB, 1], ["32 MB", 32 * MB, 1], ["4 × 8 MB", 32 * MB, 4], ["8 × 8 MB", 64 * MB, 8]];
   for (const [label, len, parts] of tests) {
     if (p + len > size) p = 0;
     await time(label, p, len, parts);
@@ -869,6 +900,8 @@ function makeEngine(dir) {
     const rd = /^\[jp-read\] (\d+) (\d+)(?: (\d+))?/.exec(message);
     if (message.startsWith("[jp-note]")) console.warn(message);
     if (rd) { readStats.n++; readStats.bytes += +rd[1]; readStats.ms += +rd[2]; readStats.max = Math.max(readStats.max, +rd[2]); readStats.wait += +(rd[3] ?? rd[2]); return; }
+    const md = /^\[jp-mode\] parts (\d+) (\d+)(?: ([\d.]+))?/.exec(message);
+    if (md) { readStats.mode = `${md[1]} at once, ${(+md[2] / 1048576).toFixed(0)} MB pieces` + (md[3] ? ` (switched: a block came in at ${md[3]} MB/s)` : ""); return; }
     logTail.push(message);
     if (logTail.length > 40) logTail.shift();
     const sp = message.match(/speed=\s*([\d.]+)x/);
@@ -894,6 +927,7 @@ function makeEngine(dir) {
     coreURL: abs(dir + "ffmpeg-core.js"),
     wasmURL: abs(dir + "ffmpeg-core.wasm"),
     workerURL: abs(dir + "ffmpeg-core.worker.js"),
+    jpReaders: Math.max(2, READERS || 8),   // helper threads reading the file (one spare for jumps)
   });
   return e;
 }
@@ -923,6 +957,22 @@ function killEngines() {
 
 function useSlices(clip, lite = clip.lite) {
   return !!lite && !NO_SLICE && !clip.safeMode && clip.core === CORE_NEXT;
+}
+
+/* Bytes of the file a segment decodes: from the keyframe it starts at to its
+ * last frame (from the clip's index). Audio sits interleaved alongside. */
+function segBytes(clip, seg) {
+  const v = clip.info && clip.info.video;
+  if (!v || !v.offset || !v.count) return null;
+  const t0 = seg[0] * 1e6, t1 = (seg[0] + seg[1]) * 1e6;
+  let kf = 0;
+  for (let i = 0; i < v.count; i++) if (v.key[i] && v.time[i] <= t0) kf = i;
+  let end = v.offset[kf];
+  for (let i = kf; i < v.count; i++) {
+    if (v.time[i] < t1) end = Math.max(end, v.offset[i] + v.size[i]);
+    else if (v.key[i]) break;
+  }
+  return { s: v.offset[kf], e: end };
 }
 
 function encodeArgs(clip, inPath, out, seg, n = 1, lite = clip.lite) {
@@ -1031,13 +1081,19 @@ async function transcode(clip) {
   if (clip === activeClip) selectClip(clip);
 
   const inPath = "/input/" + clip.file.name;
-  // The first 32 MB was already read when the clip was opened: hand it over
+  // The start of the file was read when the clip was opened: hand it over
   // so the decoder doesn't wait ~2 s to read it again on slow-read laptops.
+  // How fast it came in decides how the rest is read.
   let head = null;
   try { head = await takeHead(clip.file); } catch {}
+  if (head) clip.headRead = head;
+  const mode = READERS === 1 ? "big" : READERS > 1 || (head && head.slow) ? "parts" : "auto";
+  readStats.mode = mode === "big" ? "whole 32 MB blocks, one at a time (?readers=1)" :
+    mode === "auto" ? "whole 32 MB blocks, one at a time (pieces if reads turn out slow)" : readStats.mode;
+  const jpRead = { mode, part: PART_MB * 1048576, sim: READ_SIM };
   for (const e of pool) {
     try { await e.ff.createDir("/input"); } catch {}
-    await e.ff.mount("WORKERFS", { files: [clip.file], ...(head ? { jpHead: head } : {}) }, "/input");
+    await e.ff.mount("WORKERFS", { files: [clip.file], jpRead, ...(head ? { jpHead: head.data } : {}) }, "/input");
   }
   try {
     if (clip.segs) {
@@ -1068,6 +1124,9 @@ async function transcode(clip) {
           e.seg = seg; e.segT = 0; e.lastAdvance = performance.now();
           const t0 = performance.now();
           const out = `seg${i}.mp4`;
+          // Tell the file readers which bytes this segment needs.
+          const range = segBytes(clip, seg);
+          if (range) try { await e.ff.writeFile("/.jp-hint", JSON.stringify(range)); } catch {}
           const ret = await e.ff.exec(encodeArgs(clip, inPath, out, seg, n, lite));
           (clip.segLog = clip.segLog || []).push({ i, engine: slot, len: seg[1], lite, sl: useSlices(clip, lite), sec: (performance.now() - t0) / 1000 });
           // Combined speed across engines decides the next segments' mode:
@@ -1224,6 +1283,7 @@ async function classify(clip) {
   if (nativeUrl) {
     clip.playUrl = nativeUrl;
     clip.status = "native";
+    forgetFile(clip.file);   // the browser reads the file itself
     return;
   }
   if (!hwFirst && v && !v.unsupported && glOK && !HW_OFF && (await tryHw())) return;
@@ -1248,6 +1308,7 @@ async function addFiles(fileList) {
   if (!activeClip) selectClip(fresh[0]);
 
   for (const clip of fresh) {
+    if (READ_TEST) { clip.readTest = []; await readTest(clip.file, clip.readTest); clip.readTestDone = true; clip.addedAt = performance.now(); }
     await classify(clip);
     renderClips();
     if (clip === activeClip) selectClip(clip);
@@ -1256,6 +1317,43 @@ async function addFiles(fileList) {
 }
 
 els.addBtn.addEventListener("click", () => els.fileInput.click());
+
+/* Clear cache: forget saved previews and prepare the selected clip again as
+ * if it had just been dropped, so the same file can be timed twice. The
+ * decoder stays loaded; Windows may also still hold the file in memory, so a
+ * second run can read faster than the first. */
+els.clearBtn.addEventListener("click", async () => {
+  els.clearBtn.disabled = true;
+  try {
+    const bytes = await cacheClear();
+    const old = activeClip;
+    if (!old) { notify(`Saved previews cleared (${(bytes / 1e6).toFixed(0)} MB).`); return; }
+    if (currentJob === old) {
+      old.status = "cancelled";
+      old.abort = true;
+      killEngines();
+      currentJob = null;
+    }
+    stopPlayback();
+    if (hwPlayer && hwPlayer.clip === old) destroyHw();
+    if (old.playUrl) URL.revokeObjectURL(old.playUrl);
+    forgetFile(old.file);
+    const fresh = { id: nextId++, file: old.file, status: "probing", pct: 0, playUrl: null, blob: null, addedAt: performance.now() };
+    clips[clips.indexOf(old)] = fresh;
+    Object.assign(readStats, { n: 0, bytes: 0, ms: 0, max: 0, wait: 0, mode: "" });
+    demuxReads.n = 0;
+    demuxReads.ms = 0;
+    selectClip(fresh);
+    notify(`Saved previews cleared (${(bytes / 1e6).toFixed(0)} MB). Preparing this clip again from the start.`);
+    if (READ_TEST) { fresh.readTest = []; await readTest(fresh.file, fresh.readTest); fresh.readTestDone = true; fresh.addedAt = performance.now(); }
+    await classify(fresh);
+    renderClips();
+    if (fresh === activeClip) selectClip(fresh);
+    if (fresh.status === "queued") pump();
+  } finally {
+    els.clearBtn.disabled = false;
+  }
+});
 els.fileInput.addEventListener("change", () => {
   addFiles(els.fileInput.files);
   els.fileInput.value = "";
@@ -1415,7 +1513,7 @@ if (params.has("diag")) {
       if (c.speed) lines.push("cpu path: " + c.speed.toFixed(2) + "x real time · " + (c.lite ? "lite (I+P frames)" : "full frame rate") + " · " + (useSlices(c) ? Math.min(8, Math.min(12, Math.max(4, cores))) + " slice threads" : Math.min(12, Math.max(4, cores)) + " frame threads"));
       if (v) lines.push("codec:    " + v.codec + " · " + v.width + "x" + v.height + (v.chroma ? " · " + v.chroma + " " + v.bitDepth + "-bit" : ""));
       if (c.hwConfig) lines.push("decoder:  " + c.hwConfig.hardwareAcceleration);
-      if (!nativeResult.has(c) && c.status !== "working") {   // don't compete with the decoder for the disk
+      if (!nativeResult.has(c) && c.status !== "working" && c.status !== "probing") {   // don't compete with the decoder for the disk
         nativeResult.set(c, "testing…");
         probeNative(c.file).then((u) => { nativeResult.set(c, u ? "yes" : "no"); if (u) URL.revokeObjectURL(u); });
       }
@@ -1423,11 +1521,8 @@ if (params.has("diag")) {
       if (c.nativeCheck) lines.push("native:   " + c.nativeCheck);
       if (c.cached) lines.push("cache:    " + (c.cached === "loaded" ? "opened from saved preview" : "preview saved") + " (" + (c.cacheBytes / 1e6).toFixed(1) + " MB)");
       if (c.probeTime != null) lines.push("open:     index read in " + c.probeTime.toFixed(1) + "s (" + demuxReads.n + " reads so far, " + (demuxReads.ms / Math.max(1, demuxReads.n) / 1000).toFixed(1) + "s avg)");
-      if (READ_TEST) {
-        if (!c.readTest && c.status === "working") c.readTest0 = ["waits until prep finishes"];
-        if (!c.readTest && c.status !== "working") { c.readTest = ["running…"]; readTest(c.file).then((r) => { c.readTest = r; }); }
-        lines.push("read test (size: time, speed):", ...(c.readTest || c.readTest0 || []).map((l) => "  " + l));
-      }
+      if (c.headRead) { const h = c.headRead; lines.push("start:    " + (h.bytes / 1048576).toFixed(0) + " MB in " + (h.ms / 1000).toFixed(1) + "s · " + (h.rate / 1000).toFixed(1) + " MB/s" + (h.complete ? "" : " · stopped early, decoder reads the rest") + (h.slow ? " · slow source" : "")); }
+      if (READ_TEST && c.readTest) lines.push("read test (size: time, speed):", ...c.readTest.map((l) => "  " + l), ...(c.readTestDone ? [] : ["  running… (the clip is checked after this)"]));
     }
     if (c && c.segs) {
       const v = glOK ? video : els.fallbackVideo;
@@ -1439,7 +1534,8 @@ if (params.has("diag")) {
         "  engine load:   " + (c.engineWait != null ? c.engineWait.toFixed(1) + "s" : "-") + "   first picture " + (c.firstPicture ? c.firstPicture.toFixed(1) + "s" : "-") + "   plays " + (c.playAt != null ? c.playAt.toFixed(1) + "s" : "-") + "   all ready " + (c.readyAt ? c.readyAt.toFixed(1) + "s" : "-"),
         "  prepared:      " + preparedTo(c).toFixed(1) + " / " + c.duration.toFixed(1) + "s · playhead " + (v.currentTime || 0).toFixed(1) + "s" + (c.autoplay ? " · buffering, wait " + (isFinite(c.wait) ? c.wait.toFixed(1) + "s" : "?") : ""),
         "  stalls:        " + (c.stalls || 0) + (q ? "   dropped frames " + q.droppedVideoFrames + " / " + q.totalVideoFrames : ""),
-        "  disk reads:    " + readStats.n + (readStats.n ? " × 32 MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(0) + " MB/s" : ""),
+        "  reading:       " + (readStats.mode || "-"),
+        "  disk reads:    " + readStats.n + (readStats.n ? " · " + (readStats.bytes / 1048576).toFixed(0) + " MB · " + (readStats.ms / readStats.n).toFixed(0) + " ms avg, " + readStats.max + " max · " + (readStats.bytes / 1e6 / Math.max(readStats.ms / 1000, 0.001)).toFixed(1) + " MB/s per read" + (c.readyAt ? " · " + (readStats.bytes / 1e6 / c.readyAt).toFixed(1) + " MB/s overall" : "") : ""),
         "  decoder waited for disk: " + (readStats.wait / 1000).toFixed(1) + "s",
         "  segments (#, engine, length, mode, time, speed):",
         ...(c.segLog || []).slice(-8).map((g) => "    " + String(g.i).padStart(2) + "  e" + g.engine + "  " + g.len.toFixed(1) + "s  " + (g.lite ? (g.sl ? "lite/sl" : "lite") : "full") + "  " + g.sec.toFixed(1) + "s  " + (g.len / g.sec).toFixed(2) + "x"),
